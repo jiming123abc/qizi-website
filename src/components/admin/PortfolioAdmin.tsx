@@ -28,7 +28,7 @@ import {
   PortfolioItem 
 } from '../../data/store';
 import { generateQRCode } from '../../lib/qrCode';
-import { uploadImage, checkVideoBitrate, uploadVideoDirectToOSS, uploadVideoToServerWithCompression, uploadVideoWithBrowserCompression, UploadError } from '../../lib/ossUtils';
+import { uploadImage, checkVideoBitrate, uploadVideoDirectToOSS, uploadVideoToServerWithCompression, uploadVideoWithBrowserCompression, uploadVideoWithAliyunMPS, UploadError } from '../../lib/ossUtils';
 import { validateVodUrl } from '../../lib/vodUtils';
 import { ensureImageOnOSS } from '../../lib/aiGenerator';
 
@@ -71,7 +71,7 @@ export function PortfolioAdmin() {
   }>({ phase: 'idle', progress: 0, message: '' });
   const [showHighBitrateDialog, setShowHighBitrateDialog] = useState(false);
   const [pendingHighBitrateFile, setPendingHighBitrateFile] = useState<File | null>(null);
-  const [pendingHighBitrateInfo, setPendingHighBitrateInfo] = useState<{ bitrateKbps: number | null; fileSizeMB: string; serverCompressionAvailable: boolean } | null>(null);
+  const [pendingHighBitrateInfo, setPendingHighBitrateInfo] = useState<{ bitrateKbps: number | null; fileSizeMB: string; serverCompressionAvailable: boolean; width: number | null; height: number | null } | null>(null);
   const [showCompressionFailedDialog, setShowCompressionFailedDialog] = useState(false);
   const [pendingCompressionFailedUrl, setPendingCompressionFailedUrl] = useState<string | null>(null);
   const [pendingForceLocal, setPendingForceLocal] = useState(false);
@@ -416,10 +416,12 @@ export function PortfolioAdmin() {
       message: `正在检测视频码率...` 
     });
 
+    let stage: 'check' | 'upload' = 'check';
     try {
       const check = await checkVideoBitrate(file);
       
       if (check.decision === 'direct_oss') {
+        stage = 'upload';
         const bitrateMsg = check.bitrateKbps ? ` (码率 ${check.bitrateKbps}kbps)` : '';
         setVideoUploadStatus({ 
           phase: 'uploading', 
@@ -444,6 +446,8 @@ export function PortfolioAdmin() {
         bitrateKbps: check.bitrateKbps,
         fileSizeMB,
         serverCompressionAvailable: check.serverCompressionAvailable,
+        width: check.width,
+        height: check.height,
       });
       setShowHighBitrateDialog(true);
       setIsLoading(false);
@@ -452,7 +456,7 @@ export function PortfolioAdmin() {
       setVideoUploadStatus({ 
         phase: 'done', 
         progress: 0, 
-        message: `检测失败: ${uploadError.message}` 
+        message: `${stage === 'check' ? '检测失败' : '上传失败'}: ${uploadError.message}` 
       });
       setIsLoading(false);
     }
@@ -516,6 +520,47 @@ export function PortfolioAdmin() {
       progress: 0, 
       message: '您可以自行压缩视频后再尝试上传。' 
     });
+  };
+
+  const handleAliyunMpsCompressUpload = async () => {
+    if (!pendingHighBitrateFile || !pendingHighBitrateInfo) return;
+
+    setShowHighBitrateDialog(false);
+    setIsLoading(true);
+
+    setVideoUploadStatus({ 
+      phase: 'uploading', 
+      progress: 0, 
+      message: `正在上传原始视频至 OSS (${pendingHighBitrateInfo.fileSizeMB}MB)...` 
+    });
+
+    try {
+      const result = await uploadVideoWithAliyunMPS(
+        pendingHighBitrateFile,
+        {
+          targetBitrateKbps: 3000,
+          originalBitrateKbps: pendingHighBitrateInfo.bitrateKbps,
+          width: pendingHighBitrateInfo.width,
+          height: pendingHighBitrateInfo.height,
+        },
+        (progress) => {
+          setVideoUploadStatus({ ...progress, phase: progress.phase as any });
+        }
+      );
+
+      setFormData(prev => ({ ...prev, videoUrl: result.url }));
+      setVideoUploadStatus(prev => ({ ...prev, phase: 'done', progress: 100 }));
+      autoCaptureFirstFrame(result.url);
+      setIsLoading(false);
+    } catch (error) {
+      const uploadError = error as UploadError;
+      setVideoUploadStatus({
+        phase: 'done',
+        progress: 0,
+        message: `阿里云云端压缩失败: ${uploadError.message}。可尝试改用浏览器压缩或服务器压缩。`
+      });
+      setIsLoading(false);
+    }
   };
 
   const handleBrowserCompressUpload = async () => {
@@ -748,7 +793,7 @@ export function PortfolioAdmin() {
                   </p>
                   {!pendingHighBitrateInfo.serverCompressionAvailable && (
                     <p className="text-sm text-red-400 mt-2">
-                      文件超过 Cloudflare 95MB 限制，无法通过服务器压缩。请使用浏览器压缩或自行压缩后上传。
+                      文件超过 Cloudflare 95MB 限制，无法通过服务器压缩。请使用阿里云云端压缩、浏览器压缩或自行压缩后上传。
                     </p>
                   )}
                 </div>
@@ -760,6 +805,13 @@ export function PortfolioAdmin() {
                 >
                   <div className="text-sm font-medium">取消上传</div>
                   <div className="text-xs text-on-surface-variant/60 mt-0.5">手动将视频压缩后再次上传</div>
+                </button>
+                <button
+                  onClick={handleAliyunMpsCompressUpload}
+                  className="w-full px-4 py-3 rounded-xl bg-blue-600 text-white hover:bg-blue-500 transition-colors text-left"
+                >
+                  <div className="text-sm font-medium">阿里云云端压缩上传</div>
+                  <div className="text-xs text-white/70 mt-0.5">云端转码，不占本机与服务器资源，无文件大小限制</div>
                 </button>
                 <button
                   onClick={handleBrowserCompressUpload}

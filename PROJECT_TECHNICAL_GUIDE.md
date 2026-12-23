@@ -492,3 +492,22 @@ pm2 restart qizi-website-server && pm2 restart qizi-video-server
 # 查看 Nginx 配置
 nginx -t && nginx -s reload
 ```
+
+## 十四、视频压缩上传路径（后台作品视频）
+
+上传视频时前端先调用 `checkVideoBitrate()` 计算码率；≤3000kbps 直接客户端直传 OSS，>3000kbps 弹窗提供三种压缩方式：
+
+| 方式 | 实现 | 说明 |
+|---|---|---|
+| 阿里云 MPS 云端压缩 | `uploadVideoWithAliyunMPS()`（`src/lib/ossUtils.ts`）+ `server/server.js` MPS 接口 | 原始视频直传 OSS → 提交 MPS 转码（3000kbps H.264/AAC，保持原分辨率）→ 每 2s 轮询 → 完成后返回压缩后 URL 并删除原始文件；不占本机/服务器 CPU，无文件大小限制 |
+| 浏览器自动压缩 | `compressVideoInBrowser()`（`src/lib/videoCompressor.ts`，ffmpeg.wasm） | 浏览器内转码后直传 OSS，首次需加载约 18MB wasm 组件 |
+| 服务器自动压缩 | `POST /api/upload/video?compress=true`（ffmpeg） | 仅文件 ≤95MB（Cloudflare 单请求限制）时可用 |
+
+### MPS 相关接口
+- `GET /api/aliyun/mps/status`：检查配置（`configured`、`pipelineId` 脱敏、bucket、endpoint）
+- `POST /api/aliyun/transcode`：提交转码，入参 `{ ossKey, originalBitrate, targetBitrate, width, height }`；码率未超标返回 `{ skipped: true, originalUrl }`；仅接受 `videos/` 目录下的 key
+- `GET /api/aliyun/transcode/:taskId`：轮询状态，返回 `{ status: pending|processing|done|error, progress, outputUrl }`
+- `POST /api/aliyun/transcode-cleanup`：失败/取消时删除已直传的原始视频（入参 `{ taskId }` 或 `{ ossKey }`）
+
+### 环境变量（`.env`）
+`MPS_PIPELINE_ID=0cc988ceb8d74543b4151a3ced4f7c0f`；AccessKey 复用 `REACT_APP_OSS_ACCESS_KEY_ID/SECRET`（若配置了 `ALIYUN_ACCESS_KEY_ID/SECRET` 则优先使用）。MPS 输出直接写入当前 Bucket（`REACT_APP_OSS_BUCKET=qizi-store`，`oss-cn-beijing`），输出 key 为 `<原key去扩展名>_transcode_custom.mp4`。

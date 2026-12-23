@@ -57,6 +57,7 @@ export interface UploadProgress {
 
 export interface UploadResult {
   url: string;
+  key?: string;
   compressed: boolean;
   compressionFailed?: boolean;
   originalSizeKB?: number;
@@ -75,6 +76,8 @@ export type UploadDecision = {
   decision: 'direct_oss' | 'needs_confirmation';
   bitrateKbps: number | null;
   duration: number | null;
+  width: number | null;
+  height: number | null;
   fileSizeMB: string;
   serverCompressionAvailable: boolean;
 };
@@ -167,10 +170,10 @@ export async function checkVideoBitrate(file: File): Promise<UploadDecision> {
   const result = await estimateVideoBitrate(file);
   
   if (result.bitrateKbps === null || result.bitrateKbps <= TARGET_BITRATE_KBPS) {
-    return { decision: 'direct_oss', bitrateKbps: result.bitrateKbps, duration: result.duration, fileSizeMB, serverCompressionAvailable };
+    return { decision: 'direct_oss', bitrateKbps: result.bitrateKbps, duration: result.duration, width: result.width, height: result.height, fileSizeMB, serverCompressionAvailable };
   }
   
-  return { decision: 'needs_confirmation', bitrateKbps: result.bitrateKbps, duration: result.duration, fileSizeMB, serverCompressionAvailable };
+  return { decision: 'needs_confirmation', bitrateKbps: result.bitrateKbps, duration: result.duration, width: result.width, height: result.height, fileSizeMB, serverCompressionAvailable };
 }
 
 // 客户端直传 OSS（低码率视频，不经过服务器）
@@ -205,7 +208,7 @@ export async function uploadVideoDirectToOSS(
     throw new Error(err.error || '获取上传凭证失败');
   }
 
-  const { signedUrl, publicUrl } = await presignResponse.json();
+  const { signedUrl, publicUrl, key } = await presignResponse.json();
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -224,13 +227,19 @@ export async function uploadVideoDirectToOSS(
       if (xhr.status >= 200 && xhr.status < 300) {
         const fileSizeMB = (file.size / 1024 / 1024).toFixed(2);
         onProgress?.({ phase: 'done', progress: 100, message: `视频上传完成\n大小: ${fileSizeMB}MB` });
-        resolve({ url: publicUrl, compressed: false });
+        resolve({ url: publicUrl, key, compressed: false });
       } else {
-        reject(new Error(`OSS 上传失败: HTTP ${xhr.status}`));
+        let detail = '';
+        try {
+          const code = xhr.responseText.match(/<Code>([^<]+)<\/Code>/)?.[1];
+          const msg = xhr.responseText.match(/<Message>([^<]+)<\/Message>/)?.[1];
+          detail = [code, msg].filter(Boolean).join(': ');
+        } catch { /* 忽略解析失败 */ }
+        reject(new Error(`OSS 上传失败: HTTP ${xhr.status}${detail ? ` (${detail})` : ''}`));
       }
     });
 
-    xhr.addEventListener('error', () => reject(new Error('网络错误')));
+    xhr.addEventListener('error', () => reject(new Error('网络错误，请检查网络，或确认 OSS Bucket 已允许当前域名跨域访问')));
     xhr.addEventListener('timeout', () => reject(new Error('上传超时')));
 
     xhr.send(file);
@@ -421,10 +430,151 @@ export async function uploadVideoWithBrowserCompression(
       }
     });
 
-    xhr.addEventListener('error', () => reject(new Error('网络错误')));
+    xhr.addEventListener('error', () => reject(new Error('网络错误，请检查网络，或确认 OSS Bucket 已允许当前域名跨域访问')));
     xhr.addEventListener('timeout', () => reject(new Error('上传超时')));
     xhr.send(compressedFile);
   });
+}
+
+// 阿里云 MPS 云端转码压缩：原始视频直传 OSS → 提交 MPS 转码任务 → 轮询结果
+export async function uploadVideoWithAliyunMPS(
+  file: File,
+  options: {
+    targetBitrateKbps?: number;
+    originalBitrateKbps?: number | null;
+    width?: number | null;
+    height?: number | null;
+  } = {},
+  onProgress?: (progress: UploadProgress) => void
+): Promise<UploadResult> {
+  if (!validateFileType(file, 'video')) {
+    throw new Error('不支持的视频格式，请上传 MP4、WebM、OGG 或 MOV 格式');
+  }
+
+  const sizeValidation = validateFileSize(file, 'video');
+  if (!sizeValidation.valid) {
+    const fileSizeMB = (file.size / (1024 * 1024)).toFixed(2);
+    throw new Error(`视频大小不能超过 ${sizeValidation.maxSizeMB}MB，当前文件大小: ${fileSizeMB}MB`);
+  }
+
+  const targetBitrateKbps = options.targetBitrateKbps || TARGET_BITRATE_KBPS;
+  const originalSizeKB = Math.round(file.size / 1024);
+
+  // 1. 原始视频直传 OSS（不经过服务器，避免 Cloudflare 单请求大小限制）
+  let uploadedKey: string | undefined;
+  const directResult = await uploadVideoDirectToOSS(file, (p) => {
+    onProgress?.({
+      phase: p.phase === 'done' ? 'uploading' : p.phase,
+      progress: Math.round((p.progress / 100) * 30),
+      message: p.message ? `上传原始视频：${p.message}` : p.message
+    });
+  });
+  uploadedKey = directResult.key;
+
+  const cleanup = async (body: Record<string, unknown>) => {
+    try {
+      await fetch(`${API_BASE_URL}/api/aliyun/transcode-cleanup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+    } catch { /* 忽略清理失败 */ }
+  };
+
+  if (!uploadedKey) {
+    throw new Error('获取 OSS 文件标识失败，无法提交云端转码');
+  }
+
+  // 2. 提交 MPS 转码任务
+  onProgress?.({ phase: 'compressing', progress: 32, message: '正在提交阿里云云端转码任务...' });
+  let submitRes: Response;
+  try {
+    submitRes = await fetch(`${API_BASE_URL}/api/aliyun/transcode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ossKey: uploadedKey,
+        videoUrl: directResult.url,
+        filename: file.name,
+        originalBitrate: options.originalBitrateKbps ?? undefined,
+        targetBitrate: targetBitrateKbps,
+        width: options.width ?? undefined,
+        height: options.height ?? undefined
+      })
+    });
+  } catch {
+    await cleanup({ ossKey: uploadedKey });
+    throw new Error('提交云端转码任务失败：网络错误');
+  }
+
+  if (!submitRes.ok) {
+    const err = await submitRes.json().catch(() => ({}));
+    await cleanup({ ossKey: uploadedKey });
+    throw new Error(err.error || '提交云端转码任务失败');
+  }
+
+  const submitData = await submitRes.json();
+  if (submitData.skipped) {
+    onProgress?.({ phase: 'done', progress: 100, message: '视频码率已符合要求，无需压缩' });
+    return { url: submitData.originalUrl || directResult.url, key: uploadedKey, compressed: false, originalSizeKB };
+  }
+
+  const taskId: string = submitData.taskId;
+  if (!taskId) {
+    await cleanup({ ossKey: uploadedKey });
+    throw new Error('云端转码任务创建失败');
+  }
+
+  // 3. 每 2 秒轮询转码状态（最多 10 分钟）
+  const maxAttempts = 300;
+  for (let attempts = 0; attempts < maxAttempts; attempts++) {
+    await new Promise(resolve => setTimeout(resolve, 2000));
+
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE_URL}/api/aliyun/transcode/${taskId}`);
+    } catch {
+      continue; // 单次轮询网络抖动，继续重试
+    }
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || '查询云端转码任务失败');
+    }
+
+    const task = await res.json();
+
+    if (task.status === 'done') {
+      const url = task.outputUrl || task.url;
+      if (!url) throw new Error('云端转码完成但未返回视频地址');
+      onProgress?.({
+        phase: 'done',
+        progress: 100,
+        message: `阿里云云端压缩完成\n原始大小: ${(originalSizeKB / 1024).toFixed(2)}MB，目标码率: ${targetBitrateKbps}kbps`
+      });
+      return {
+        url,
+        compressed: true,
+        originalSizeKB,
+        originalBitrate: options.originalBitrateKbps ?? undefined,
+        targetBitrate: targetBitrateKbps,
+      };
+    }
+
+    if (task.status === 'error' || task.status === 'cancelled' || task.success === false) {
+      throw new Error(task.error || '云端转码失败');
+    }
+
+    const p = typeof task.progress === 'number' ? Math.max(0, Math.min(99, task.progress)) : 0;
+    onProgress?.({
+      phase: 'compressing',
+      progress: 32 + Math.round(p * 0.68),
+      message: task.message || `阿里云云端转码中... ${p}%`
+    });
+  }
+
+  await cleanup({ taskId });
+  throw new Error('云端转码超时，请稍后重试');
 }
 
 // 文件类型检测：判断某个 File 是图片、视频，还是不支持

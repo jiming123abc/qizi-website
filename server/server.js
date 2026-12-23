@@ -865,6 +865,283 @@ app.post('/api/oss/presign', async (req, res) => {
   }
 });
 
+// ==================== 阿里云 MPS 云端转码压缩 ====================
+// 客户端先直传原始视频到 OSS，再提交 MPS 转码任务，轮询完成后返回压缩后的 OSS 地址
+const MPS_ENDPOINT = 'https://mts.cn-beijing.aliyuncs.com/';
+const MPS_API_VERSION = '2014-06-18';
+const MPS_TARGET_BITRATE_KBPS = 3000;
+const mpsAccessKeyId = process.env.ALIYUN_ACCESS_KEY_ID || process.env.REACT_APP_OSS_ACCESS_KEY_ID || '';
+const mpsAccessKeySecret = process.env.ALIYUN_ACCESS_KEY_SECRET || process.env.REACT_APP_OSS_ACCESS_KEY_SECRET || '';
+const mpsPipelineId = process.env.MPS_PIPELINE_ID || '0cc988ceb8d74543b4151a3ced4f7c0f';
+const isMPSConfigured = Boolean(isOSSConfigured && mpsAccessKeyId && mpsAccessKeySecret && mpsPipelineId);
+const mpsTasks = new Map(); // taskId -> 任务状态
+
+function percentEncode(str) {
+  return encodeURIComponent(String(str))
+    .replace(/!/g, '%21').replace(/'/g, '%27')
+    .replace(/\(/g, '%28').replace(/\)/g, '%29')
+    .replace(/\*/g, '%2A');
+}
+
+function mpsSign(accessKeySecret, method, params) {
+  const canonicalized = Object.keys(params).sort()
+    .map(k => `${percentEncode(k)}=${percentEncode(params[k])}`)
+    .join('&');
+  const stringToSign = `${method.toUpperCase()}&${percentEncode('/')}&${percentEncode(canonicalized)}`;
+  return crypto.createHmac('sha1', accessKeySecret + '&').update(stringToSign).digest('base64');
+}
+
+async function callMpsApi(action, params) {
+  const method = 'POST';
+  const allParams = {
+    Action: action,
+    Format: 'JSON',
+    AccessKeyId: mpsAccessKeyId,
+    SignatureMethod: 'HMAC-SHA1',
+    SignatureVersion: '1.0',
+    SignatureNonce: crypto.randomBytes(8).toString('hex'),
+    Timestamp: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    Version: MPS_API_VERSION,
+    ...params
+  };
+  const finalParams = { ...allParams, Signature: mpsSign(mpsAccessKeySecret, method, allParams) };
+  const queryString = Object.keys(finalParams).sort()
+    .map(k => `${percentEncode(k)}=${percentEncode(finalParams[k])}`).join('&');
+  const res = await fetch(MPS_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: queryString
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(`阿里云 MPS 错误: ${data.Code || res.status} - ${data.Message || '请求失败'}`);
+  if (data.Code && data.Code !== 'Success') throw new Error(`阿里云 MPS 错误: ${data.Code} - ${data.Message}`);
+  return data;
+}
+
+function mpsPublicUrl(key) {
+  const region = process.env.REACT_APP_OSS_REGION || 'oss-cn-beijing';
+  return `https://${process.env.REACT_APP_OSS_BUCKET}.${region}.aliyuncs.com/${key}`;
+}
+
+function isSafeVideoKey(key) {
+  return typeof key === 'string' && /^videos\/[^?#]+$/.test(key) && !key.includes('..');
+}
+
+async function deleteOssKeySafe(key, label) {
+  if (!ossClient || !isSafeVideoKey(key)) return;
+  try {
+    await ossClient.delete(key);
+    console.log(`[MPS] 已删除${label || '文件'}: ${key}`);
+  } catch (e) {
+    console.warn(`[MPS] 删除${label || '文件'}失败: ${key}`, e.message);
+  }
+}
+
+// 查询 MPS 配置状态
+app.get('/api/aliyun/mps/status', (req, res) => {
+  res.json({
+    configured: isMPSConfigured,
+    pipelineId: mpsPipelineId ? `${mpsPipelineId.slice(0, 4)}****${mpsPipelineId.slice(-4)}` : '',
+    ossBucket: process.env.REACT_APP_OSS_BUCKET || '',
+    ossLocation: process.env.REACT_APP_OSS_REGION || 'oss-cn-beijing',
+    mpsEndpoint: MPS_ENDPOINT
+  });
+});
+
+// 提交 MPS 转码任务
+app.post('/api/aliyun/transcode', async (req, res) => {
+  try {
+    if (!isMPSConfigured || !ossClient) {
+      return res.status(500).json({ success: false, error: '阿里云 MPS 未配置' });
+    }
+    const { ossKey, originalBitrate, targetBitrate, width, height } = req.body || {};
+    if (!isSafeVideoKey(ossKey)) {
+      return res.status(400).json({ success: false, error: '缺少或非法的 ossKey（仅支持 videos/ 目录）' });
+    }
+
+    const target = Number(targetBitrate) > 0 ? Number(targetBitrate) : MPS_TARGET_BITRATE_KBPS;
+    const original = Number(originalBitrate);
+    if (original > 0 && original <= target) {
+      return res.json({
+        success: true,
+        skipped: true,
+        message: '视频码率符合要求，无需压缩',
+        originalUrl: mpsPublicUrl(ossKey)
+      });
+    }
+
+    const location = process.env.REACT_APP_OSS_REGION || 'oss-cn-beijing';
+    const bucket = process.env.REACT_APP_OSS_BUCKET;
+    const outputKey = ossKey.replace(/\.[^./]+$/, '') + '_transcode_custom.mp4';
+
+    const videoConfig = {
+      Codec: 'H.264',
+      Bitrate: String(target),
+      Maxrate: String(target),
+      Bufsize: String(target * 2),
+      Fps: '30',
+      Profile: 'High',
+      Level: '4.1'
+    };
+    const w = Number(width);
+    const h = Number(height);
+    if (w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+      videoConfig.Width = String(Math.round(w));
+      videoConfig.Height = String(Math.round(h));
+    }
+
+    const outputs = [{
+      OutputObject: percentEncode(outputKey),
+      Container: { Format: 'mp4' },
+      Video: videoConfig,
+      Audio: { Codec: 'aac', Bitrate: '128', SampleRate: '44100', Channels: '2' }
+    }];
+
+    const submit = await callMpsApi('SubmitJobs', {
+      Input: JSON.stringify({
+        Location: location,
+        Bucket: bucket,
+        Object: percentEncode(ossKey)
+      }),
+      OutputBucket: bucket,
+      OutputLocation: location,
+      Outputs: JSON.stringify(outputs),
+      PipelineId: mpsPipelineId
+    });
+
+    const jobResult = submit.JobResultList && submit.JobResultList.JobResult && submit.JobResultList.JobResult[0];
+    if (!jobResult) throw new Error('MPS 未返回任务结果');
+    if (jobResult.Code && jobResult.Code !== 'Success') {
+      throw new Error(`MPS 提交失败: ${jobResult.Code} - ${jobResult.Message || ''}`);
+    }
+    const jobId = jobResult.Job && jobResult.Job.JobId;
+    if (!jobId) throw new Error('MPS 未返回 JobId');
+
+    const taskId = `transcode-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    mpsTasks.set(taskId, {
+      taskId,
+      jobId,
+      ossKey,
+      outputKey,
+      status: 'pending',
+      progress: 0,
+      message: '已提交云端转码任务',
+      createdAt: Date.now()
+    });
+    console.log(`[MPS] 提交转码任务成功 taskId=${taskId} jobId=${jobId} key=${ossKey}`);
+
+    res.json({ success: true, taskId, jobId, skipped: false });
+  } catch (error) {
+    console.error('[MPS] 提交转码任务失败:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 查询 MPS 转码任务状态
+app.get('/api/aliyun/transcode/:taskId', async (req, res) => {
+  try {
+    const task = mpsTasks.get(req.params.taskId);
+    if (!task) {
+      return res.status(404).json({ success: false, error: '任务不存在或已过期' });
+    }
+
+    if (task.status === 'done' || task.status === 'error' || task.status === 'cancelled') {
+      return res.json({
+        success: task.status === 'done',
+        status: task.status,
+        progress: task.progress,
+        outputUrl: task.outputUrl || null,
+        url: task.outputUrl || null,
+        error: task.error || null
+      });
+    }
+
+    const query = await callMpsApi('QueryJobList', { JobIds: task.jobId });
+    const job = query.JobList && query.JobList.Job && query.JobList.Job[0];
+    if (!job) {
+      return res.json({ success: true, status: 'processing', progress: task.progress, message: task.message });
+    }
+
+    if (job.State === 'TranscodeSuccess') {
+      const outFile = (job.Output && job.Output.OutputFile) || {};
+      let outputKey = outFile.Object ? decodeURIComponent(outFile.Object) : task.outputKey;
+      if (!outputKey || outputKey.includes('..')) outputKey = task.outputKey;
+      task.status = 'done';
+      task.progress = 100;
+      task.outputUrl = mpsPublicUrl(outputKey);
+      task.message = '云端转码完成';
+      // 清理原始未压缩文件（压缩结果已可用）
+      deleteOssKeySafe(task.ossKey, '原始视频');
+      console.log(`[MPS] 转码完成 taskId=${task.taskId} -> ${task.outputUrl}`);
+      return res.json({
+        success: true,
+        status: 'done',
+        progress: 100,
+        outputUrl: task.outputUrl,
+        url: task.outputUrl,
+        message: task.message
+      });
+    }
+
+    if (job.State === 'TranscodeFail') {
+      task.status = 'error';
+      task.error = `${job.Code || 'TranscodeFail'}: ${job.Message || '云端转码失败'}`;
+      task.message = task.error;
+      deleteOssKeySafe(task.ossKey, '失败任务的原始视频');
+      console.error(`[MPS] 转码失败 taskId=${task.taskId}: ${task.error}`);
+      return res.json({
+        success: false,
+        status: 'error',
+        progress: task.progress,
+        error: task.error
+      });
+    }
+
+    // Submitted / Transcoding
+    task.status = job.State === 'Transcoding' ? 'processing' : 'pending';
+    const percent = parseFloat(String(job.Percent != null ? job.Percent : 0));
+    task.progress = Number.isFinite(percent) ? Math.max(0, Math.min(99, Math.round(percent))) : task.progress;
+    task.message = task.status === 'processing' ? `阿里云云端转码中... ${task.progress}%` : '任务已提交，等待转码...';
+
+    res.json({
+      success: true,
+      status: task.status,
+      progress: task.progress,
+      message: task.message
+    });
+  } catch (error) {
+    console.error('[MPS] 查询转码任务失败:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 取消/失败时清理：删除已直传的原始视频，并移除任务
+app.post('/api/aliyun/transcode-cleanup', async (req, res) => {
+  try {
+    const { taskId, ossKey } = req.body || {};
+    let keyToDelete = ossKey;
+    if (taskId && mpsTasks.has(taskId)) {
+      const task = mpsTasks.get(taskId);
+      if (task.status !== 'done' && !keyToDelete) keyToDelete = task.ossKey;
+      task.status = 'cancelled';
+      mpsTasks.delete(taskId);
+    }
+    await deleteOssKeySafe(keyToDelete, '原始视频');
+    res.json({ success: true });
+  } catch (error) {
+    console.error('[MPS] 清理失败:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 定期清理超过 1 小时的 MPS 任务记录
+setInterval(() => {
+  const now = Date.now();
+  for (const [taskId, task] of mpsTasks.entries()) {
+    if (now - task.createdAt > 3600000) mpsTasks.delete(taskId);
+  }
+}, 600000).unref();
+
 // 使用内存存储上传进度（生产环境可以使用Redis）
 const uploadProgressStore = new Map();
 const videoTasks = new Map(); // 任务id -> 状态对象

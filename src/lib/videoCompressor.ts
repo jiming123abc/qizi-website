@@ -19,6 +19,8 @@ interface FFmpegWasmInstance {
 export type VideoBitrateInfo = {
   bitrateKbps: number | null;
   duration: number | null;
+  width: number | null;
+  height: number | null;
 };
 
 const TARGET_BITRATE_KBPS = 3000;
@@ -38,24 +40,26 @@ export async function estimateVideoBitrate(file: File): Promise<VideoBitrateInfo
     const url = URL.createObjectURL(file);
     let resolved = false;
 
-    const done = (bitrateKbps: number | null, duration: number | null) => {
+    const done = (bitrateKbps: number | null, duration: number | null, width: number | null = null, height: number | null = null) => {
       if (resolved) return;
       resolved = true;
       video.removeAttribute('src');
       video.load();
       document.body.removeChild(video);
       URL.revokeObjectURL(url);
-      resolve({ bitrateKbps, duration });
+      resolve({ bitrateKbps, duration, width, height });
     };
 
     video.onloadedmetadata = () => {
       const duration = video.duration;
+      const width = video.videoWidth || null;
+      const height = video.videoHeight || null;
       if (duration && duration > 0 && isFinite(duration)) {
         const fileSizeBits = file.size * 8;
         const bitrateKbps = Math.round(fileSizeBits / duration / 1000);
-        done(bitrateKbps, duration);
+        done(bitrateKbps, duration, width, height);
       } else {
-        done(null, null);
+        done(null, null, width, height);
       }
     };
 
