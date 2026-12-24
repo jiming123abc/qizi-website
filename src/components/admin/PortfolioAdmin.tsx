@@ -71,7 +71,7 @@ export function PortfolioAdmin() {
   }>({ phase: 'idle', progress: 0, message: '' });
   const [showHighBitrateDialog, setShowHighBitrateDialog] = useState(false);
   const [pendingHighBitrateFile, setPendingHighBitrateFile] = useState<File | null>(null);
-  const [pendingHighBitrateInfo, setPendingHighBitrateInfo] = useState<{ bitrateKbps: number | null; fileSizeMB: string; serverCompressionAvailable: boolean; width: number | null; height: number | null } | null>(null);
+  const [pendingHighBitrateInfo, setPendingHighBitrateInfo] = useState<{ bitrateKbps: number | null; fileSizeMB: string; serverCompressionAvailable: boolean; width: number | null; height: number | null; targetBitrateKbps: number; resolutionLabel: string; estimatedSizeMB: number | null } | null>(null);
   const [showCompressionFailedDialog, setShowCompressionFailedDialog] = useState(false);
   const [pendingCompressionFailedUrl, setPendingCompressionFailedUrl] = useState<string | null>(null);
   const [pendingForceLocal, setPendingForceLocal] = useState(false);
@@ -448,6 +448,9 @@ export function PortfolioAdmin() {
         serverCompressionAvailable: check.serverCompressionAvailable,
         width: check.width,
         height: check.height,
+        targetBitrateKbps: check.targetBitrateKbps,
+        resolutionLabel: check.resolutionLabel,
+        estimatedSizeMB: check.estimatedSizeMB,
       });
       setShowHighBitrateDialog(true);
       setIsLoading(false);
@@ -487,7 +490,7 @@ export function PortfolioAdmin() {
     try {
       const result = await uploadVideoToServerWithCompression(pendingHighBitrateFile, (progress) => {
         setVideoUploadStatus({ ...progress, phase: progress.phase as any });
-      });
+      }, false, pendingHighBitrateInfo.targetBitrateKbps);
 
       if (result.compressionFailed) {
         setPendingCompressionFailedUrl(result.url);
@@ -538,7 +541,7 @@ export function PortfolioAdmin() {
       const result = await uploadVideoWithAliyunMPS(
         pendingHighBitrateFile,
         {
-          targetBitrateKbps: 3000,
+          targetBitrateKbps: pendingHighBitrateInfo.targetBitrateKbps,
           originalBitrateKbps: pendingHighBitrateInfo.bitrateKbps,
           width: pendingHighBitrateInfo.width,
           height: pendingHighBitrateInfo.height,
@@ -578,7 +581,7 @@ export function PortfolioAdmin() {
     try {
       const result = await uploadVideoWithBrowserCompression(pendingHighBitrateFile, (progress) => {
         setVideoUploadStatus({ ...progress, phase: progress.phase as any });
-      });
+      }, { targetBitrateKbps: pendingHighBitrateInfo.targetBitrateKbps });
 
       setFormData(prev => ({ ...prev, videoUrl: result.url }));
       setVideoUploadStatus(prev => ({ ...prev, phase: 'done', progress: 100 }));
@@ -611,7 +614,7 @@ export function PortfolioAdmin() {
     try {
       const result = await uploadVideoWithBrowserCompression(pendingHighBitrateFile, (progress) => {
         setVideoUploadStatus({ ...progress, phase: progress.phase as any });
-      });
+      }, { targetBitrateKbps: pendingHighBitrateInfo.targetBitrateKbps });
       setFormData(prev => ({ ...prev, videoUrl: result.url }));
       setVideoUploadStatus(prev => ({ ...prev, phase: 'done', progress: 100 }));
       autoCaptureFirstFrame(result.url);
@@ -783,51 +786,53 @@ export function PortfolioAdmin() {
                 <div>
                   <h3 className="font-headline text-lg font-bold text-on-surface">视频码率过高</h3>
                   <p className="text-sm text-on-surface-variant mt-1">
-                    当前视频码率{' '}
+                    {pendingHighBitrateInfo.width && pendingHighBitrateInfo.height && (
+                      <>{pendingHighBitrateInfo.width}×{pendingHighBitrateInfo.height}（{pendingHighBitrateInfo.resolutionLabel}档）· </>
+                    )}
+                    当前码率{' '}
                     {pendingHighBitrateInfo.bitrateKbps !== null ? (
                       <span className="font-bold text-yellow-400">{pendingHighBitrateInfo.bitrateKbps}kbps</span>
                     ) : (
                       <span className="font-bold text-yellow-400">未能检测</span>
                     )}
-                    ，超过建议的 3000kbps，建议压缩后上传。
+                    ，建议不高于{' '}
+                    <span className="font-bold text-green-400">{pendingHighBitrateInfo.targetBitrateKbps}kbps</span>
+                    ，建议压缩后上传。
                   </p>
+                  {pendingHighBitrateInfo.estimatedSizeMB !== null && (
+                    <p className="text-xs text-on-surface-variant/70 mt-1">
+                      当前大小 {pendingHighBitrateInfo.fileSizeMB}MB，压缩后预计约 {pendingHighBitrateInfo.estimatedSizeMB}MB（保持原分辨率）
+                    </p>
+                  )}
                   {!pendingHighBitrateInfo.serverCompressionAvailable && (
                     <p className="text-sm text-red-400 mt-2">
-                      文件超过 Cloudflare 95MB 限制，无法通过服务器压缩。请使用阿里云云端压缩、浏览器压缩或自行压缩后上传。
+                      文件超过 Cloudflare 95MB 限制，无法通过服务器压缩，请选择阿里云云端压缩或浏览器压缩。
                     </p>
                   )}
                 </div>
               </div>
               <div className="space-y-2">
                 <button
-                  onClick={handleCancelHighBitrateUpload}
-                  className="w-full px-4 py-3 rounded-xl bg-surface-container-low border border-white/10 text-on-surface-variant hover:text-on-surface transition-colors text-left"
-                >
-                  <div className="text-sm font-medium">取消上传</div>
-                  <div className="text-xs text-on-surface-variant/60 mt-0.5">手动将视频压缩后再次上传</div>
-                </button>
-                <button
                   onClick={handleAliyunMpsCompressUpload}
                   className="w-full px-4 py-3 rounded-xl bg-blue-600 text-white hover:bg-blue-500 transition-colors text-left"
                 >
-                  <div className="text-sm font-medium">阿里云云端压缩上传</div>
-                  <div className="text-xs text-white/70 mt-0.5">云端转码，不占本机与服务器资源，无文件大小限制</div>
+                  <div className="text-sm font-medium">阿里云云端压缩上传 <span className="ml-1 rounded bg-white/20 px-1.5 py-0.5 text-[10px] align-middle">推荐</span></div>
+                  <div className="text-xs text-white/70 mt-0.5">云端转码到 {pendingHighBitrateInfo.targetBitrateKbps}kbps，不占本机与服务器资源，无文件大小限制</div>
                 </button>
                 <button
                   onClick={handleBrowserCompressUpload}
                   className="w-full px-4 py-3 rounded-xl bg-green-600 text-white hover:bg-green-500 transition-colors text-left"
                 >
                   <div className="text-sm font-medium">浏览器自动压缩上传</div>
-                  <div className="text-xs text-white/70 mt-0.5">首次使用会自动下载压缩组件，处理速度慢</div>
+                  <div className="text-xs text-white/70 mt-0.5">首次使用需下载约 18MB 压缩组件，处理速度慢，文件过大可能导致浏览器崩溃</div>
                 </button>
-                <p className="text-xs text-on-surface-variant/50 px-1">建议视频文件不超过 500MB，过大可能导致浏览器崩溃</p>
                 {pendingHighBitrateInfo.serverCompressionAvailable ? (
                   <button
                     onClick={handleConfirmHighBitrateUpload}
                     className="w-full px-4 py-3 rounded-xl bg-primary text-on-primary hover:bg-primary/90 transition-colors text-left"
                   >
                     <div className="text-sm font-medium">服务器自动压缩上传</div>
-                    <div className="text-xs text-on-primary/70 mt-0.5">需上传远程服务器，处理速度慢</div>
+                    <div className="text-xs text-on-primary/70 mt-0.5">需上传远程服务器，占用服务器 CPU，处理速度慢</div>
                   </button>
                 ) : (
                   <button
@@ -838,6 +843,13 @@ export function PortfolioAdmin() {
                     <div className="text-xs mt-0.5">文件超过 Cloudflare 95MB 限制</div>
                   </button>
                 )}
+                <button
+                  onClick={handleCancelHighBitrateUpload}
+                  className="w-full px-4 py-3 rounded-xl bg-surface-container-low border border-white/10 text-on-surface-variant hover:text-on-surface transition-colors text-left"
+                >
+                  <div className="text-sm font-medium">取消上传</div>
+                  <div className="text-xs text-on-surface-variant/60 mt-0.5">手动将视频压缩后再次上传</div>
+                </button>
               </div>
             </div>
           </div>

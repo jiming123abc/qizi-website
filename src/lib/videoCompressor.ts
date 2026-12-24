@@ -23,7 +23,29 @@ export type VideoBitrateInfo = {
   height: number | null;
 };
 
-const TARGET_BITRATE_KBPS = 3000;
+// 目标码率按视频短边（min(width, height)，横竖屏统一）分三档
+export const VIDEO_BITRATE_TIERS = [
+  { minShortSide: 1080, bitrateKbps: 3000, label: '1080p' },
+  { minShortSide: 720, bitrateKbps: 2000, label: '720p' },
+  { minShortSide: 0, bitrateKbps: 1000, label: '480p 及以下' },
+] as const;
+
+// 根据分辨率推导目标码率（前后端保持一致，服务端 server.js 内有同样的一份）
+export function getTargetVideoBitrate(width: number | null | undefined, height: number | null | undefined): {
+  bitrateKbps: number;
+  label: string;
+} {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  const shortSide = w > 0 && h > 0 ? Math.min(w, h) : 0;
+  for (const tier of VIDEO_BITRATE_TIERS) {
+    if (shortSide >= tier.minShortSide) {
+      return { bitrateKbps: tier.bitrateKbps, label: tier.label };
+    }
+  }
+  return { bitrateKbps: VIDEO_BITRATE_TIERS[VIDEO_BITRATE_TIERS.length - 1].bitrateKbps, label: VIDEO_BITRATE_TIERS[VIDEO_BITRATE_TIERS.length - 1].label };
+}
+
 const FFMPEG_BASE = '/ffmpeg';
 const UMD_SCRIPT_URL = `${FFMPEG_BASE}/ffmpeg.umd.js`;
 const CORE_JS_URL = `${FFMPEG_BASE}/ffmpeg-core.js`;
@@ -101,8 +123,10 @@ async function fetchAsBlobURL(url: string): Promise<string> {
 
 export async function compressVideoInBrowser(
   file: File,
-  onProgress?: (stage: 'loading' | 'compressing', progress: number) => void
+  onProgress?: (stage: 'loading' | 'compressing', progress: number) => void,
+  targetBitrateKbps: number = 3000
 ): Promise<{ success: true; file: File } | { success: false; message: string }> {
+  const bitrate = Math.max(300, Math.min(20000, Math.round(Number(targetBitrateKbps) || 3000)));
   try {
     onProgress?.('loading', 0);
     const umdLoaded = await loadFFmpegUMD();
@@ -140,10 +164,9 @@ export async function compressVideoInBrowser(
       '-i', inputFileName,
       '-c:v', 'libx264',
       '-preset', 'ultrafast',
-      '-b:v', `${TARGET_BITRATE_KBPS}k`,
-      '-maxrate', `${TARGET_BITRATE_KBPS}k`,
-      '-bufsize', `${TARGET_BITRATE_KBPS * 2}k`,
-      '-crf', '28',
+      '-b:v', `${bitrate}k`,
+      '-maxrate', `${bitrate}k`,
+      '-bufsize', `${bitrate * 2}k`,
       '-movflags', '+faststart',
       '-y',
       outputFileName,

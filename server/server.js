@@ -315,60 +315,61 @@ async function compressImage(buffer, maxSizeKB = 300) {
 }
 
 // 获取视频比特率（kbps）
-async function getVideoBitrate(buffer) {
-  return new Promise((resolve, reject) => {
-    const fs = require('fs');
+async function getVideoInfo(buffer) {
+  return new Promise((resolve) => {
     const tempPath = path.join(__dirname, `temp_${Date.now()}_probe.mp4`);
-    
+
     // 设置超时（30秒）
     const timeoutId = setTimeout(() => {
       if (fs.existsSync(tempPath)) {
-        fs.unlinkSync(tempPath);
+        try { fs.unlinkSync(tempPath); } catch (e) { /* 忽略 */ }
       }
-      console.warn('获取视频比特率超时');
+      console.warn('获取视频信息超时');
       resolve(null);
     }, 30000);
-    
+
     try {
       fs.writeFileSync(tempPath, buffer);
-      
+
       ffmpeg.ffprobe(tempPath, (err, metadata) => {
         clearTimeout(timeoutId);
         try {
-          if (fs.existsSync(tempPath)) {
-            fs.unlinkSync(tempPath);
-          }
-        } catch (e) {
-          // 忽略删除错误
-        }
-        
-        if (err) {
-          console.warn('无法获取视频比特率:', err.message);
+          if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+        } catch (e) { /* 忽略删除错误 */ }
+
+        if (err || !metadata || !metadata.streams) {
+          if (err) console.warn('无法获取视频信息:', err.message);
           resolve(null);
           return;
         }
-        
-        if (metadata && metadata.streams) {
+
+        try {
           const videoStream = metadata.streams.find(s => s.codec_type === 'video');
-          if (videoStream && videoStream.bit_rate) {
-            const bitrateKbps = Math.round(parseInt(videoStream.bit_rate) / 1000);
-            resolve(bitrateKbps);
-            return;
+          const duration = Number(metadata.format && metadata.format.duration) || 0;
+          let bitrateKbps = null;
+          if (videoStream && Number(videoStream.bit_rate) > 0) {
+            bitrateKbps = Math.round(Number(videoStream.bit_rate) / 1000);
+          } else if (duration > 0) {
+            // 部分容器（如 webm）没有 stream.bit_rate，用文件大小/时长估算
+            const size = Number((metadata.format && metadata.format.size) || buffer.length);
+            bitrateKbps = Math.round(size * 8 / duration / 1000);
           }
+          resolve({
+            bitrateKbps,
+            width: videoStream && videoStream.width ? Number(videoStream.width) : null,
+            height: videoStream && videoStream.height ? Number(videoStream.height) : null,
+            duration: duration > 0 ? duration : null
+          });
+        } catch (e) {
+          resolve(null);
         }
-        
-        resolve(null);
       });
     } catch (err) {
       clearTimeout(timeoutId);
       try {
-        if (fs.existsSync(tempPath)) {
-          fs.unlinkSync(tempPath);
-        }
-      } catch (e) {
-        // 忽略删除错误
-      }
-      console.warn('获取视频比特率出错:', err.message);
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch (e) { /* 忽略删除错误 */ }
+      console.warn('获取视频信息出错:', err.message);
       resolve(null);
     }
   });
@@ -418,12 +419,11 @@ async function compressVideo(inputBuffer, maxBitrateKbps = 3000, onProgress) {
       ffmpegCommand = ffmpeg(tempInputPath)
         .outputOptions([
           `-b:v ${maxBitrateKbps}k`,
-          `-maxrate ${maxBitrateKbps + 500}k`,
+          `-maxrate ${maxBitrateKbps}k`,
           `-bufsize ${maxBitrateKbps * 2}k`,
           '-preset ultrafast',
           '-c:v libx264',
           '-c:a aac',
-          '-crf 28',
           '-movflags +faststart'
         ])
         .on('progress', (progress) => {
@@ -843,16 +843,31 @@ app.post('/api/video/snapshots', express.json({ limit: '1mb' }), async (req, res
 });
 
 // OSS 预签名上传接口（客户端直传 OSS 使用）
+const ALLOWED_PRESIGN_FOLDERS = ['videos', 'images', 'snapshots'];
 app.post('/api/oss/presign', async (req, res) => {
   try {
     if (!isOSSConfigured || !ossClient) {
       return res.status(500).json({ error: 'OSS 未配置' });
     }
-    const { folder, filename, contentType } = req.body;
+    const { folder, filename, contentType } = req.body || {};
     if (!folder || !filename) {
       return res.status(400).json({ error: '缺少参数 folder 或 filename' });
     }
-    const key = `${folder}/${Date.now()}-${filename}`;
+    if (!ALLOWED_PRESIGN_FOLDERS.includes(folder)) {
+      return res.status(400).json({ error: '不支持的目录' });
+    }
+
+    // 规范化 key：只保留安全字符，避免中文/空格/路径穿越导致签名 URL 或公开访问异常
+    const rawName = String(filename);
+    const rawExt = path.extname(rawName).toLowerCase();
+    const safeExt = /^[.][a-z0-9]{1,8}$/.test(rawExt) ? rawExt : (String(contentType || '').startsWith('video/') ? '.mp4' : '.bin');
+    const baseName = path.basename(rawName, rawExt)
+      .replace(/[^a-zA-Z0-9_-]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 40) || 'file';
+    const key = `${folder}/${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${baseName}${safeExt}`;
+
     const signedUrl = ossClient.signatureUrl(key, {
       method: 'PUT',
       'Content-Type': contentType || 'application/octet-stream',
@@ -869,12 +884,33 @@ app.post('/api/oss/presign', async (req, res) => {
 // 客户端先直传原始视频到 OSS，再提交 MPS 转码任务，轮询完成后返回压缩后的 OSS 地址
 const MPS_ENDPOINT = 'https://mts.cn-beijing.aliyuncs.com/';
 const MPS_API_VERSION = '2014-06-18';
-const MPS_TARGET_BITRATE_KBPS = 3000;
 const mpsAccessKeyId = process.env.ALIYUN_ACCESS_KEY_ID || process.env.REACT_APP_OSS_ACCESS_KEY_ID || '';
 const mpsAccessKeySecret = process.env.ALIYUN_ACCESS_KEY_SECRET || process.env.REACT_APP_OSS_ACCESS_KEY_SECRET || '';
 const mpsPipelineId = process.env.MPS_PIPELINE_ID || '0cc988ceb8d74543b4151a3ced4f7c0f';
 const isMPSConfigured = Boolean(isOSSConfigured && mpsAccessKeyId && mpsAccessKeySecret && mpsPipelineId);
 const mpsTasks = new Map(); // taskId -> 任务状态
+
+// 码率策略：按视频短边分三档（与前端 src/lib/videoCompressor.ts 保持一致）
+const VIDEO_BITRATE_TIERS = [
+  { minShortSide: 1080, bitrateKbps: 3000, label: '1080p' },
+  { minShortSide: 720, bitrateKbps: 2000, label: '720p' },
+  { minShortSide: 0, bitrateKbps: 1000, label: '480p 及以下' }
+];
+function getTargetVideoBitrate(width, height) {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  const shortSide = w > 0 && h > 0 ? Math.min(w, h) : 0;
+  for (const tier of VIDEO_BITRATE_TIERS) {
+    if (shortSide >= tier.minShortSide) return { bitrateKbps: tier.bitrateKbps, label: tier.label };
+  }
+  const last = VIDEO_BITRATE_TIERS[VIDEO_BITRATE_TIERS.length - 1];
+  return { bitrateKbps: last.bitrateKbps, label: last.label };
+}
+
+// 心跳防孤儿：超过 5 分钟没有任何轮询的任务视为用户已离开，自动取消并清理
+const MPS_HEARTBEAT_TIMEOUT_MS = Number(process.env.MPS_HEARTBEAT_TIMEOUT_MS) || 300000;
+// 终态任务在内存中的保留时长
+const MPS_TASK_RETENTION_MS = Number(process.env.MPS_TASK_RETENTION_MS) || 900000;
 
 function percentEncode(str) {
   return encodeURIComponent(String(str))
@@ -937,6 +973,37 @@ async function deleteOssKeySafe(key, label) {
   }
 }
 
+// 取消 MPS 任务（尽力而为，失败不影响清理流程）
+async function cancelMpsJob(jobId) {
+  if (!jobId) return;
+  try {
+    await callMpsApi('CancelJob', { JobId: jobId });
+    console.log(`[MPS] 已取消云端任务: ${jobId}`);
+  } catch (e) {
+    console.warn(`[MPS] 取消云端任务失败（可能已结束）: ${jobId}`, e.message);
+  }
+}
+
+// 构建 MPS 输出 URL（优先使用 MPS 返回的 Bucket/Location，避免跨区域/硬编码问题）
+function mpsOutputUrl(outFile, fallbackKey) {
+  const bucket = outFile && outFile.Bucket ? outFile.Bucket : process.env.REACT_APP_OSS_BUCKET;
+  const location = outFile && outFile.Location ? outFile.Location : (process.env.REACT_APP_OSS_REGION || 'oss-cn-beijing');
+  return `https://${bucket}.${location}.aliyuncs.com/${fallbackKey}`;
+}
+
+function stripTaskForResponse(task) {
+  return {
+    success: task.status === 'done',
+    status: task.status,
+    progress: task.progress,
+    message: task.message || '',
+    outputUrl: task.outputUrl || null,
+    url: task.outputUrl || null,
+    compressedSizeKB: task.compressedSizeKB || null,
+    error: task.error || null
+  };
+}
+
 // 查询 MPS 配置状态
 app.get('/api/aliyun/mps/status', (req, res) => {
   res.json({
@@ -959,20 +1026,41 @@ app.post('/api/aliyun/transcode', async (req, res) => {
       return res.status(400).json({ success: false, error: '缺少或非法的 ossKey（仅支持 videos/ 目录）' });
     }
 
-    const target = Number(targetBitrate) > 0 ? Number(targetBitrate) : MPS_TARGET_BITRATE_KBPS;
-    const original = Number(originalBitrate);
+    // 码率策略：优先按分辨率短边推导目标码率（服务端权威判定，不信任前端）
+    const w = Number(width);
+    const h = Number(height);
+    const hasResolution = w > 0 && h > 0 && w <= 8192 && h <= 8192;
+    const tier = hasResolution ? getTargetVideoBitrate(w, h) : null;
+    const requestedTarget = Number(targetBitrate);
+    const target = tier
+      ? tier.bitrateKbps
+      : (requestedTarget > 0 ? Math.max(300, Math.min(20000, Math.round(requestedTarget))) : 3000);
+    const resolutionLabel = tier ? tier.label : '未知';
+
+    // 原始码率：优先用前端传入；未传时由文件大小/时长估算
+    let original = Number(originalBitrate);
+    if (!(original > 0)) {
+      try {
+        const head = await ossClient.head(ossKey);
+        const size = Number(head.res && head.res.headers && head.res.headers['content-length']);
+        const duration = Number((req.body || {}).duration);
+        if (size > 0 && duration > 0) original = Math.round(size * 8 / duration / 1000);
+      } catch (e) { /* 忽略，继续走转码 */ }
+    }
     if (original > 0 && original <= target) {
       return res.json({
         success: true,
         skipped: true,
-        message: '视频码率符合要求，无需压缩',
+        message: `视频码率（${original}kbps）未超过 ${resolutionLabel} 档目标 ${target}kbps，无需压缩`,
+        targetBitrate: target,
         originalUrl: mpsPublicUrl(ossKey)
       });
     }
 
     const location = process.env.REACT_APP_OSS_REGION || 'oss-cn-beijing';
     const bucket = process.env.REACT_APP_OSS_BUCKET;
-    const outputKey = ossKey.replace(/\.[^./]+$/, '') + '_transcode_custom.mp4';
+    // 输出直接写入项目规范目录，避免二次下载/上传；时间戳+随机串避免重名
+    const outputKey = `videos/transcode-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.mp4`;
 
     const videoConfig = {
       Codec: 'H.264',
@@ -983,9 +1071,7 @@ app.post('/api/aliyun/transcode', async (req, res) => {
       Profile: 'High',
       Level: '4.1'
     };
-    const w = Number(width);
-    const h = Number(height);
-    if (w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+    if (hasResolution) {
       videoConfig.Width = String(Math.round(w));
       videoConfig.Height = String(Math.round(h));
     }
@@ -1010,51 +1096,59 @@ app.post('/api/aliyun/transcode', async (req, res) => {
     });
 
     const jobResult = submit.JobResultList && submit.JobResultList.JobResult && submit.JobResultList.JobResult[0];
-    if (!jobResult) throw new Error('MPS 未返回任务结果');
+    if (!jobResult) {
+      deleteOssKeySafe(ossKey, '提交失败任务的原始视频');
+      throw new Error('MPS 未返回任务结果');
+    }
     if (jobResult.Code && jobResult.Code !== 'Success') {
+      deleteOssKeySafe(ossKey, '提交失败任务的原始视频');
       throw new Error(`MPS 提交失败: ${jobResult.Code} - ${jobResult.Message || ''}`);
     }
     const jobId = jobResult.Job && jobResult.Job.JobId;
-    if (!jobId) throw new Error('MPS 未返回 JobId');
+    if (!jobId) {
+      deleteOssKeySafe(ossKey, '提交失败任务的原始视频');
+      throw new Error('MPS 未返回 JobId');
+    }
 
-    const taskId = `transcode-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const now = Date.now();
+    const taskId = `transcode-${now}-${crypto.randomBytes(4).toString('hex')}`;
     mpsTasks.set(taskId, {
       taskId,
       jobId,
       ossKey,
       outputKey,
+      targetBitrate: target,
+      resolutionLabel,
       status: 'pending',
       progress: 0,
       message: '已提交云端转码任务',
-      createdAt: Date.now()
+      createdAt: now,
+      lastQueriedAt: now
     });
-    console.log(`[MPS] 提交转码任务成功 taskId=${taskId} jobId=${jobId} key=${ossKey}`);
+    console.log(`[MPS] 提交转码任务成功 taskId=${taskId} jobId=${jobId} key=${ossKey} target=${target}kbps`);
 
-    res.json({ success: true, taskId, jobId, skipped: false });
+    res.json({ success: true, taskId, jobId, skipped: false, targetBitrate: target });
   } catch (error) {
     console.error('[MPS] 提交转码任务失败:', error.message);
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// 查询 MPS 转码任务状态
+// 查询 MPS 转码任务状态（每次轮询刷新心跳）
 app.get('/api/aliyun/transcode/:taskId', async (req, res) => {
   try {
     const task = mpsTasks.get(req.params.taskId);
     if (!task) {
-      return res.status(404).json({ success: false, error: '任务不存在或已过期' });
+      return res.status(404).json({ success: false, status: 'not_found', error: '任务不存在或已过期' });
     }
 
-    if (task.status === 'done' || task.status === 'error' || task.status === 'cancelled') {
-      return res.json({
-        success: task.status === 'done',
-        status: task.status,
-        progress: task.progress,
-        outputUrl: task.outputUrl || null,
-        url: task.outputUrl || null,
-        error: task.error || null
-      });
+    const active = task.status === 'pending' || task.status === 'processing';
+    if (!active) {
+      return res.json(stripTaskForResponse(task));
     }
+
+    // 心跳：前端每 2 秒轮询一次，超过 5 分钟无轮询会被清理定时器判定为孤儿任务
+    task.lastQueriedAt = Date.now();
 
     const query = await callMpsApi('QueryJobList', { JobIds: task.jobId });
     const job = query.JobList && query.JobList.Job && query.JobList.Job[0];
@@ -1066,35 +1160,36 @@ app.get('/api/aliyun/transcode/:taskId', async (req, res) => {
       const outFile = (job.Output && job.Output.OutputFile) || {};
       let outputKey = outFile.Object ? decodeURIComponent(outFile.Object) : task.outputKey;
       if (!outputKey || outputKey.includes('..')) outputKey = task.outputKey;
+      if (!isSafeVideoKey(outputKey)) outputKey = task.outputKey;
+
       task.status = 'done';
       task.progress = 100;
-      task.outputUrl = mpsPublicUrl(outputKey);
+      task.finishedAt = Date.now();
+      task.outputUrl = mpsOutputUrl(outFile, outputKey);
       task.message = '云端转码完成';
+
+      // 读取输出文件大小（失败不影响结果）
+      try {
+        const head = await ossClient.head(outputKey);
+        const size = Number(head.res && head.res.headers && head.res.headers['content-length']);
+        if (size > 0) task.compressedSizeKB = Math.round(size / 1024);
+      } catch (e) { /* 忽略 */ }
+
       // 清理原始未压缩文件（压缩结果已可用）
       deleteOssKeySafe(task.ossKey, '原始视频');
       console.log(`[MPS] 转码完成 taskId=${task.taskId} -> ${task.outputUrl}`);
-      return res.json({
-        success: true,
-        status: 'done',
-        progress: 100,
-        outputUrl: task.outputUrl,
-        url: task.outputUrl,
-        message: task.message
-      });
+      return res.json(stripTaskForResponse(task));
     }
 
     if (job.State === 'TranscodeFail') {
       task.status = 'error';
+      task.finishedAt = Date.now();
       task.error = `${job.Code || 'TranscodeFail'}: ${job.Message || '云端转码失败'}`;
       task.message = task.error;
       deleteOssKeySafe(task.ossKey, '失败任务的原始视频');
+      deleteOssKeySafe(task.outputKey, '失败任务输出文件');
       console.error(`[MPS] 转码失败 taskId=${task.taskId}: ${task.error}`);
-      return res.json({
-        success: false,
-        status: 'error',
-        progress: task.progress,
-        error: task.error
-      });
+      return res.json(stripTaskForResponse(task));
     }
 
     // Submitted / Transcoding
@@ -1115,18 +1210,25 @@ app.get('/api/aliyun/transcode/:taskId', async (req, res) => {
   }
 });
 
-// 取消/失败时清理：删除已直传的原始视频，并移除任务
+// 取消/失败时清理：取消云端任务，删除已直传的原始视频与可能产生的输出，并移除任务记录
 app.post('/api/aliyun/transcode-cleanup', async (req, res) => {
   try {
     const { taskId, ossKey } = req.body || {};
     let keyToDelete = ossKey;
+    let outputKeyToDelete = null;
+
     if (taskId && mpsTasks.has(taskId)) {
       const task = mpsTasks.get(taskId);
+      if (task.status === 'pending' || task.status === 'processing') {
+        await cancelMpsJob(task.jobId);
+        outputKeyToDelete = task.outputKey;
+      }
       if (task.status !== 'done' && !keyToDelete) keyToDelete = task.ossKey;
-      task.status = 'cancelled';
       mpsTasks.delete(taskId);
     }
+
     await deleteOssKeySafe(keyToDelete, '原始视频');
+    if (outputKeyToDelete) await deleteOssKeySafe(outputKeyToDelete, '未完成的输出文件');
     res.json({ success: true });
   } catch (error) {
     console.error('[MPS] 清理失败:', error.message);
@@ -1134,13 +1236,26 @@ app.post('/api/aliyun/transcode-cleanup', async (req, res) => {
   }
 });
 
-// 定期清理超过 1 小时的 MPS 任务记录
+// 心跳清理定时器：30 秒巡检一次
 setInterval(() => {
   const now = Date.now();
   for (const [taskId, task] of mpsTasks.entries()) {
-    if (now - task.createdAt > 3600000) mpsTasks.delete(taskId);
+    const active = task.status === 'pending' || task.status === 'processing';
+
+    if (active && now - (task.lastQueriedAt || task.createdAt) > MPS_HEARTBEAT_TIMEOUT_MS) {
+      console.log(`[MPS] 任务 ${taskId} 超过 ${Math.round(MPS_HEARTBEAT_TIMEOUT_MS / 1000)}s 无心跳，判定用户已离开，自动取消并清理`);
+      mpsTasks.delete(taskId);
+      cancelMpsJob(task.jobId).finally(() => {
+        deleteOssKeySafe(task.ossKey, '孤儿原始视频');
+        deleteOssKeySafe(task.outputKey, '孤儿输出文件');
+        // 取消后 MPS 可能仍短暂写入输出，10 秒后再兜底删一次
+        setTimeout(() => { deleteOssKeySafe(task.outputKey, '孤儿输出文件(延迟兜底)'); }, 10000).unref();
+      });
+    } else if (!active && now - (task.finishedAt || task.createdAt) > MPS_TASK_RETENTION_MS) {
+      mpsTasks.delete(taskId);
+    }
   }
-}, 600000).unref();
+}, 30000).unref();
 
 // 使用内存存储上传进度（生产环境可以使用Redis）
 const uploadProgressStore = new Map();
@@ -1203,18 +1318,37 @@ app.post('/api/upload/video', upload.single('file'), async (req, res) => {
         // 如果请求压缩，先读取文件并进行服务端压缩
         let fileToUpload = filePath;
         let fileBufferToUpload = null;
+        let originalBitrate = null;
+        let targetBitrateKbps = 3000;
+        let resolutionLabel = '未知';
         if (shouldCompress) {
           try {
             const fileBuffer = fs.readFileSync(filePath);
             originalSizeKB = Math.round(fileBuffer.length / 1024);
-            const bitrate = await getVideoBitrate(fileBuffer);
-            if (bitrate && bitrate > 3000) {
-              console.log(`服务端压缩开始: 码率 ${bitrate}kbps, 文件大小 ${originalSizeKB}KB`);
+            const info = await getVideoInfo(fileBuffer);
+            const requestedTarget = Number(req.query.targetBitrate);
+            const tier = info ? getTargetVideoBitrate(info.width, info.height) : null;
+            targetBitrateKbps = requestedTarget > 0
+              ? Math.max(300, Math.min(20000, Math.round(requestedTarget)))
+              : (tier ? tier.bitrateKbps : 3000);
+            resolutionLabel = tier ? tier.label : '未知';
+            originalBitrate = info && info.bitrateKbps ? info.bitrateKbps : null;
+
+            if (originalBitrate && originalBitrate > targetBitrateKbps) {
+              console.log(`服务端压缩开始: 码率 ${originalBitrate}kbps -> 目标 ${targetBitrateKbps}kbps (${resolutionLabel}), 文件大小 ${originalSizeKB}KB`);
               task.message = '正在压缩视频...';
               task.compressProgress = 0;
               videoTasks.set(taskId, task);
 
-              const compressedBuffer = await compressVideo(fileBuffer, 3000);
+              const compressedBuffer = await compressVideo(fileBuffer, targetBitrateKbps, (p) => {
+                const current = videoTasks.get(taskId);
+                if (current) {
+                  current.compressProgress = p.progress || 0;
+                  current.progress = Math.min(50, Math.round((p.progress || 0) * 0.5));
+                  current.message = `正在压缩视频... ${p.progress || 0}%`;
+                  videoTasks.set(taskId, current);
+                }
+              });
               compressedSizeKB = Math.round(compressedBuffer.length / 1024);
               if (compressedBuffer.length < fileBuffer.length) {
                 compressed = true;
@@ -1291,7 +1425,10 @@ app.post('/api/upload/video', upload.single('file'), async (req, res) => {
           compressed,
           compressionFailed,
           originalSizeKB,
-          compressedSizeKB
+          compressedSizeKB,
+          originalBitrate,
+          targetBitrate: targetBitrateKbps,
+          resolutionLabel
         };
         videoTasks.set(taskId, task);
 

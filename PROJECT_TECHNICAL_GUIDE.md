@@ -495,19 +495,35 @@ nginx -t && nginx -s reload
 
 ## 十四、视频压缩上传路径（后台作品视频）
 
-上传视频时前端先调用 `checkVideoBitrate()` 计算码率；≤3000kbps 直接客户端直传 OSS，>3000kbps 弹窗提供三种压缩方式：
+### 14.1 码率策略（前后端同一份规则）
+按视频**短边**（`min(width, height)`，横竖屏统一）分三档，前端 `src/lib/videoCompressor.ts` 与服务端 `server/server.js` 各保留一份相同实现（`getTargetVideoBitrate`）：
 
-| 方式 | 实现 | 说明 |
+| 短边分辨率 | 目标码率 | 档位标签 |
 |---|---|---|
-| 阿里云 MPS 云端压缩 | `uploadVideoWithAliyunMPS()`（`src/lib/ossUtils.ts`）+ `server/server.js` MPS 接口 | 原始视频直传 OSS → 提交 MPS 转码（3000kbps H.264/AAC，保持原分辨率）→ 每 2s 轮询 → 完成后返回压缩后 URL 并删除原始文件；不占本机/服务器 CPU，无文件大小限制 |
-| 浏览器自动压缩 | `compressVideoInBrowser()`（`src/lib/videoCompressor.ts`，ffmpeg.wasm） | 浏览器内转码后直传 OSS，首次需加载约 18MB wasm 组件 |
-| 服务器自动压缩 | `POST /api/upload/video?compress=true`（ffmpeg） | 仅文件 ≤95MB（Cloudflare 单请求限制）时可用 |
+| ≥ 1080 | 3000 kbps | 1080p |
+| ≥ 720 | 2000 kbps | 720p |
+| 其余（含未知） | 1000 kbps | 480p 及以下 |
 
-### MPS 相关接口
-- `GET /api/aliyun/mps/status`：检查配置（`configured`、`pipelineId` 脱敏、bucket、endpoint）
-- `POST /api/aliyun/transcode`：提交转码，入参 `{ ossKey, originalBitrate, targetBitrate, width, height }`；码率未超标返回 `{ skipped: true, originalUrl }`；仅接受 `videos/` 目录下的 key
-- `GET /api/aliyun/transcode/:taskId`：轮询状态，返回 `{ status: pending|processing|done|error, progress, outputUrl }`
-- `POST /api/aliyun/transcode-cleanup`：失败/取消时删除已直传的原始视频（入参 `{ taskId }` 或 `{ ossKey }`）
+判定规则：`原始码率 > 目标码率` 才需要压缩。原始码率 = `Math.round(file.size * 8 / duration / 1000)`（kbps）。
+前端 `checkVideoBitrate()` 同时返回 `targetBitrateKbps`、`resolutionLabel`、`estimatedSizeMB` 用于弹窗提示；服务端会按分辨率**再判定一次**（不信任前端传入的 target），未超标直接返回 `{ skipped: true, originalUrl }`。
 
-### 环境变量（`.env`）
-`MPS_PIPELINE_ID=0cc988ceb8d74543b4151a3ced4f7c0f`；AccessKey 复用 `REACT_APP_OSS_ACCESS_KEY_ID/SECRET`（若配置了 `ALIYUN_ACCESS_KEY_ID/SECRET` 则优先使用）。MPS 输出直接写入当前 Bucket（`REACT_APP_OSS_BUCKET=qizi-store`，`oss-cn-beijing`），输出 key 为 `<原key去扩展名>_transcode_custom.mp4`。
+### 14.2 上传与压缩流程
+1. 检测通过（码率未超标）→ `uploadVideoDirectToOSS()` 预签名 PUT 直传 OSS。
+2. 码率超标 → 弹窗（按短边显示当前码率 / 建议码率 / 预计压缩后大小），按推荐顺序提供：
+   - **阿里云云端压缩（推荐）**：`uploadVideoWithAliyunMPS()` → 原始视频直传 OSS（进度 0-30%）→ `POST /api/aliyun/transcode` 提交 MPS → 每 2 秒轮询（进度 32-100%）→ 完成后用压缩后的 URL，服务端自动删除原始视频与临时输出；不占本机/服务器 CPU，无文件大小限制。
+   - **浏览器自动压缩**：`compressVideoInBrowser()`（ffmpeg.wasm，使用同一目标码率）压缩后直传 OSS，首次需加载约 18MB wasm 组件。
+   - **服务器自动压缩**：`POST /api/upload/video?compress=true&targetBitrate=<kbps>`，服务端 ffprobe 检测分辨率与原始码率后 ffmpeg 转码，仅 ≤95MB（Cloudflare 单请求限制）时可用。
+3. 任何压缩失败路径都会调用清理接口，避免 OSS 残留未压缩原始文件。
+
+### 14.3 MPS 接口（server/server.js）
+- `GET /api/aliyun/mps/status`：配置状态（`configured`、脱敏 `pipelineId`、bucket、endpoint）
+- `POST /api/aliyun/transcode`：提交转码，入参 `{ ossKey, originalBitrate, width, height, duration? }`（`targetBitrate` 仅作无分辨率时的兜底）；输出直接写入规范命名 `videos/transcode-<时间戳>-<随机>.mp4`，保持原分辨率，H.264 High@4.1 + AAC 128kbps/44.1kHz/双声道；未超标返回 `{ skipped: true }`；仅接受 `videos/` 目录 key
+- `GET /api/aliyun/transcode/:taskId`：轮询状态（每次轮询刷新任务心跳），返回 `{ status: pending|processing|done|error, progress, outputUrl, compressedSizeKB, error }`；`TranscodeSuccess` 时读取输出大小、删除原始视频；`TranscodeFail` 时删除原始视频与输出
+- `POST /api/aliyun/transcode-cleanup`：取消/失败清理，入参 `{ taskId }` 或 `{ ossKey }`；任务进行中时调用 MPS `CancelJob` 并删除原始视频及可能产生的输出
+- **心跳防孤儿**：任务超过 5 分钟（`MPS_HEARTBEAT_TIMEOUT_MS`，默认 300000）无轮询，巡检定时器（30s 一次）自动 CancelJob 并清理原始/输出文件；终态任务保留 15 分钟（`MPS_TASK_RETENTION_MS`）
+
+### 14.4 预签名接口规范化
+`POST /api/oss/presign` 仅允许 `videos | images | snapshots` 目录；key 规范化为 `<folder>/<时间戳>-<6位随机>-<安全文件名><扩展名>`（中文/空格/特殊字符替换为 `-`），避免签名 URL 或公开访问异常。
+
+### 14.5 环境变量（`.env`）
+`MPS_PIPELINE_ID=0cc988ceb8d74543b4151a3ced4f7c0f`；AccessKey 复用 `REACT_APP_OSS_ACCESS_KEY_ID/SECRET`（若配置了 `ALIYUN_ACCESS_KEY_ID/SECRET` 则优先使用）。MPS 输出写入当前 Bucket（`REACT_APP_OSS_BUCKET=qizi-store`，`oss-cn-beijing`），输出 URL 优先使用 MPS 返回的 Bucket/Location 拼接。OSS Bucket 需在 CORS 中放行主域名并允许 `PUT` 与 `Content-Type` 请求头。
