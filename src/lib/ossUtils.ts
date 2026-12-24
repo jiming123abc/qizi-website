@@ -587,10 +587,15 @@ export async function uploadVideoWithAliyunMPS(
       if (task.status === 'done') {
         const url = task.outputUrl || task.url;
         if (!url) throw new Error('云端转码完成但未返回视频地址');
+        const origMB = (originalSizeKB / 1024).toFixed(2);
+        const compressedSizeKB = Number(task.compressedSizeKB);
+        const sizeLine = compressedSizeKB > 0
+          ? `大小: ${origMB}MB -> ${(compressedSizeKB / 1024).toFixed(2)}MB（目标码率 ${targetBitrateKbps}kbps）`
+          : `原始大小: ${origMB}MB，目标码率: ${targetBitrateKbps}kbps`;
         onProgress?.({
           phase: 'done',
           progress: 100,
-          message: `阿里云云端压缩完成\n原始大小: ${(originalSizeKB / 1024).toFixed(2)}MB，目标码率: ${targetBitrateKbps}kbps`
+          message: `阿里云云端压缩完成\n${sizeLine}`
         });
         return {
           url,
