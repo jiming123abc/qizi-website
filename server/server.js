@@ -740,49 +740,57 @@ app.post('/api/upload/from-url', express.json({ limit: '1mb' }), async (req, res
 app.post('/api/video/snapshots', express.json({ limit: '1mb' }), async (req, res) => {
   const tempFiles = [];
   try {
-    const { videoUrl, count = 5 } = req.body;
+    const { videoUrl, count = 5, firstFrame = false } = req.body;
     if (!videoUrl) {
       return res.status(400).json({ success: false, message: '缺少参数 videoUrl' });
+    }
+    const frameCount = Number(count);
+    if (!firstFrame && (!Number.isInteger(frameCount) || frameCount < 1 || frameCount > 20)) {
+      return res.status(400).json({ success: false, message: 'count 必须为 1-20 的整数' });
     }
     if (!isOSSConfigured || !ossClient) {
       return res.status(500).json({ success: false, message: 'OSS 未配置，无法保存截图' });
     }
 
-    console.log(`[video-snapshots] 视频: ${videoUrl.substring(0, 120)}, 截图数量: ${count}`);
+    console.log(`[video-snapshots] 视频: ${videoUrl.substring(0, 120)}, 首帧模式: ${!!firstFrame}, 截图数量: ${firstFrame ? 1 : frameCount}`);
 
-    // 1. 获取视频时长（ffprobe），失败时降级为固定时间点
+    // 1. 首帧模式直接取 0s，无需 ffprobe；否则获取时长，失败时降级为固定时间点
     let duration = 0;
-    try {
-      duration = await new Promise((resolve, reject) => {
-        const probeTimeout = setTimeout(() => reject(new Error('ffprobe timeout')), 20000);
-        ffmpeg.ffprobe(videoUrl, (err, metadata) => {
-          clearTimeout(probeTimeout);
-          if (err) return reject(err);
-          const d = metadata?.format?.duration;
-          resolve(d ? parseFloat(d) : 0);
-        });
-      });
-    } catch (err) {
-      console.log(`[video-snapshots] ffprobe 失败: ${err.message}，使用固定时间点`);
-    }
-
-    // 2. 计算截图时间点（秒）
     let timestamps;
-    if (duration > 0) {
-      // 避开首尾 5%，均匀分布
-      const step = duration * 0.9 / (count + 1);
-      const first = duration * 0.05;
-      timestamps = [];
-      for (let i = 1; i <= count; i++) {
-        timestamps.push(Math.min(Math.max(first + i * step, 0.5), Math.max(duration - 0.5, 0.5)));
-      }
+    if (firstFrame) {
+      timestamps = [0];
     } else {
-      // 兜底固定时间点
-      timestamps = [1, 3, 5, 7, 9].slice(0, count);
+      try {
+        duration = await new Promise((resolve, reject) => {
+          const probeTimeout = setTimeout(() => reject(new Error('ffprobe timeout')), 20000);
+          ffmpeg.ffprobe(videoUrl, (err, metadata) => {
+            clearTimeout(probeTimeout);
+            if (err) return reject(err);
+            const d = metadata?.format?.duration;
+            resolve(d ? parseFloat(d) : 0);
+          });
+        });
+      } catch (err) {
+        console.log(`[video-snapshots] ffprobe 失败: ${err.message}，使用固定时间点`);
+      }
+
+      // 2. 计算截图时间点（秒）
+      if (duration > 0) {
+        // 避开首尾 5%，均匀分布
+        const step = duration * 0.9 / (frameCount + 1);
+        const first = duration * 0.05;
+        timestamps = [];
+        for (let i = 1; i <= frameCount; i++) {
+          timestamps.push(Math.min(Math.max(first + i * step, 0.5), Math.max(duration - 0.5, 0.5)));
+        }
+      } else {
+        // 兜底固定时间点
+        timestamps = [1, 3, 5, 7, 9].slice(0, frameCount);
+      }
     }
     console.log(`[video-snapshots] 时长 ${duration}s，截图时间点: ${timestamps.map(t => t.toFixed(1)).join(', ')}`);
 
-    // 3. 逐帧截取 + 上传
+    // 3. 逐帧截取 + 上传（首帧模式不做 seek，直接解码第一帧）
     const urls = [];
     for (let i = 0; i < timestamps.length; i++) {
       const t = timestamps[i];
@@ -791,8 +799,11 @@ app.post('/api/video/snapshots', express.json({ limit: '1mb' }), async (req, res
       try {
         await new Promise((resolve, reject) => {
           const frameTimeout = setTimeout(() => reject(new Error('截图超时')), 45000);
-          ffmpeg(videoUrl)
-            .seekInput(t)
+          const command = ffmpeg(videoUrl);
+          if (!firstFrame) {
+            command.seekInput(t);
+          }
+          command
             .frames(1)
             .outputOptions([
               '-vf', 'scale=1280:-1',
@@ -809,15 +820,15 @@ app.post('/api/video/snapshots', express.json({ limit: '1mb' }), async (req, res
         }
 
         const buffer = fs.readFileSync(outputPath);
-        const ossUrl = await uploadBufferToOSS(buffer, 'snapshots', 'jpg', `frame-${i + 1}`);
+        const ossUrl = await uploadBufferToOSS(buffer, 'snapshots', 'jpg', firstFrame ? 'first-frame' : `frame-${i + 1}`);
         urls.push(ossUrl);
-        console.log(`[video-snapshots] ✅ 第 ${i + 1} 张 (${t.toFixed(1)}s) 上传: ${ossUrl.substring(0, 60)}`);
+        console.log(`[video-snapshots] ✅ ${firstFrame ? '首帧' : `第 ${i + 1} 张`} (${t.toFixed(1)}s) 上传: ${ossUrl.substring(0, 60)}`);
 
         try { fs.unlinkSync(outputPath); } catch (e) { /* 忽略 */ }
         const idx = tempFiles.indexOf(outputPath);
         if (idx >= 0) tempFiles.splice(idx, 1);
       } catch (err) {
-        console.log(`[video-snapshots] ❌ 第 ${i + 1} 张 (${t.toFixed(1)}s) 失败: ${err.message}`);
+        console.log(`[video-snapshots] ❌ ${firstFrame ? '首帧' : `第 ${i + 1} 张`} (${t.toFixed(1)}s) 失败: ${err.message}`);
         try {
           if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
         } catch (e) { /* 忽略 */ }

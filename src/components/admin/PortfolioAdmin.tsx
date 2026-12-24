@@ -248,7 +248,7 @@ export function PortfolioAdmin() {
       const response = await fetch('/api/video/snapshots', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ videoUrl, count: 1 })
+        body: JSON.stringify({ videoUrl, firstFrame: true })
       });
       const data = await response.json();
       if (data.success && data.urls && data.urls.length > 0) {
