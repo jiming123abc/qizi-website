@@ -152,27 +152,7 @@ export function HomeContentAdmin() {
         );
       }
 
-      const hadCover = !!content.heroSlides[slideIndex]?.img;
-      let posterUrl = '';
-
-      // 未设置封面时，自动截取视频首帧作为封面/加载占位（失败不影响上传结果）
-      if (!hadCover) {
-        setVideoUploadStatus({ phase: 'uploading', progress: 96, message: '视频上传完成，正在截取视频首帧作为封面...' });
-        try {
-          const snapshotRes = await fetch('/api/video/snapshots', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ videoUrl: result.url, firstFrame: true })
-          });
-          const snapshotData = await snapshotRes.json();
-          if (snapshotData.success && snapshotData.urls && snapshotData.urls[0]) {
-            posterUrl = snapshotData.urls[0];
-          }
-        } catch (snapshotError) {
-          console.warn('自动截取轮播视频首帧失败:', snapshotError);
-        }
-      }
-
+      setVideoUploadStatus({ phase: 'uploading', progress: 96, message: '视频上传完成，正在保存轮播配置...' });
       setContent(prev => {
         const newSlides = [...prev.heroSlides];
         if (!newSlides[slideIndex]) return prev;
@@ -181,7 +161,8 @@ export function HomeContentAdmin() {
           ...current,
           type: 'video',
           videoUrl: result.url,
-          img: current.img || posterUrl
+          // 视频轮播不使用封面图
+          img: ''
         };
         return { ...prev, heroSlides: newSlides };
       });
@@ -234,20 +215,33 @@ export function HomeContentAdmin() {
     setContent(prev => ({ ...prev, heroSlides: newSlides }));
   };
 
+  const handleSlideTypeChange = (index: number, type: 'image' | 'video') => {
+    setContent(prev => {
+      const newSlides = [...prev.heroSlides];
+      const current = newSlides[index];
+      if (!current) return prev;
+      newSlides[index] = type === 'video'
+        ? { ...current, type, img: '' }
+        : { ...current, type };
+      return { ...prev, heroSlides: newSlides };
+    });
+  };
+
   const handleSelectPortfolioItem = (index: number, portfolioId: number) => {
     const item = portfolioItems.find(p => p.id === portfolioId);
     if (item) {
       const newSlides = [...content.heroSlides];
+      const isVideoSlide = newSlides[index]?.type === 'video';
       newSlides[index] = {
         ...newSlides[index],
-        img: item.img,
+        img: isVideoSlide ? '' : item.img,
         label: item.tag,
         title: item.title,
         portfolioId: item.id,
-        ...(newSlides[index].type === 'video' && item.videoUrl ? { videoUrl: item.videoUrl } : {})
+        ...(isVideoSlide && item.videoUrl ? { videoUrl: item.videoUrl } : {})
       };
       setContent(prev => ({ ...prev, heroSlides: newSlides }));
-      if (newSlides[index].type === 'video' && !item.videoUrl) {
+      if (isVideoSlide && !item.videoUrl) {
         alert('该作品没有视频，请手动上传视频或填写视频地址');
       }
     }
@@ -295,7 +289,10 @@ export function HomeContentAdmin() {
     setIsLoading(true);
     try {
       // 1. 将轮播图中的 AI 生成外链图片上传到 OSS（不保存本地）
-      const newSlides = [...content.heroSlides];
+      // 视频轮播项不使用封面，顺带清空历史遗留的 img
+      const newSlides = content.heroSlides.map(slide => (
+        slide.type === 'video' ? { ...slide, img: '' } : slide
+      ));
       for (let i = 0; i < newSlides.length; i++) {
         const slideImg = newSlides[i].img;
         if (slideImg && (slideImg.startsWith('http://') || slideImg.startsWith('https://'))
@@ -445,7 +442,7 @@ export function HomeContentAdmin() {
                       <label className="block text-sm font-label text-on-surface mb-2">轮播类型</label>
                       <div className="flex gap-2">
                         <button
-                          onClick={() => updateSlide(index, 'type', 'image')}
+                          onClick={() => handleSlideTypeChange(index, 'image')}
                           className={`flex items-center gap-2 px-3 py-1.5 rounded border text-xs transition-all ${
                             slide.type !== 'video'
                               ? 'bg-primary/20 border-primary/50 text-primary'
@@ -456,7 +453,7 @@ export function HomeContentAdmin() {
                           图片
                         </button>
                         <button
-                          onClick={() => updateSlide(index, 'type', 'video')}
+                          onClick={() => handleSlideTypeChange(index, 'video')}
                           className={`flex items-center gap-2 px-3 py-1.5 rounded border text-xs transition-all ${
                             slide.type === 'video'
                               ? 'bg-primary/20 border-primary/50 text-primary'
@@ -510,7 +507,6 @@ export function HomeContentAdmin() {
                                   <div className="relative rounded-lg overflow-hidden border border-white/10 bg-black">
                                     <video
                                       src={slide.videoUrl}
-                                      poster={slide.img || undefined}
                                       muted
                                       playsInline
                                       preload="metadata"
@@ -557,7 +553,6 @@ export function HomeContentAdmin() {
                                   <div className="rounded-lg overflow-hidden border border-white/10 bg-black">
                                     <video
                                       src={slide.videoUrl}
-                                      poster={slide.img || undefined}
                                       muted
                                       playsInline
                                       preload="metadata"
@@ -609,7 +604,6 @@ export function HomeContentAdmin() {
                             <div className="relative rounded-lg overflow-hidden border border-white/10 bg-black">
                               <video
                                 src={slide.videoUrl}
-                                poster={slide.img || undefined}
                                 muted
                                 playsInline
                                 preload="metadata"
@@ -637,10 +631,9 @@ export function HomeContentAdmin() {
                       </div>
                     )}
 
+                    {slide.type !== 'video' && (
                     <div>
-                      <label className="block text-sm font-label text-on-surface mb-2">
-                        {slide.type === 'video' ? '封面图片（可选，留空自动截取视频首帧）' : '图片'}
-                      </label>
+                      <label className="block text-sm font-label text-on-surface mb-2">图片</label>
                       
                       {editingSlideIndex === index ? (
                         <div className="space-y-3">
@@ -797,6 +790,7 @@ export function HomeContentAdmin() {
                         )
                       )}
                     </div>
+                    )}
 
                     <div className="grid grid-cols-2 gap-4">
                       <div>

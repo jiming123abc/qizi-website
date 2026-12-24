@@ -42,7 +42,7 @@ export interface HomeContent {
     portfolioId?: number;
     /** 轮播类型：image（默认，兼容旧数据）或 video */
     type?: 'image' | 'video';
-    /** 视频地址（type === 'video' 时使用），img 作为视频封面/占位图 */
+    /** 视频地址（type === 'video' 时使用）；视频轮播不使用封面图 */
     videoUrl?: string;
   }[];
   heroImage: string;

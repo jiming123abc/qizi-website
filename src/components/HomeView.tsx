@@ -437,7 +437,6 @@ export function HomeView() {
                       }}
                       className="w-full h-full object-cover"
                       src={slide.videoUrl}
-                      poster={slide.img || '/images/hero-video.png'}
                       muted
                       playsInline
                       preload={index === currentSlide ? 'auto' : 'metadata'}

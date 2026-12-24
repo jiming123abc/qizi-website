@@ -530,12 +530,11 @@ nginx -t && nginx -s reload
 
 ## 十五、首页轮播图视频支持
 
-`HomeContent.heroSlides` 每项新增可选字段：`type?: 'image' | 'video'`（缺省按 `image` 兼容旧数据）与 `videoUrl?: string`；`img` 在视频轮播项中作为封面/加载占位图。
+`HomeContent.heroSlides` 每项新增可选字段：`type?: 'image' | 'video'`（缺省按 `image` 兼容旧数据）与 `videoUrl?: string`。`img` 仅用于图片轮播项；视频轮播项**不使用封面图**（切换为视频时清空 `img`，后台也不显示图片/封面设置）。
 
-- **首页渲染（`src/components/HomeView.tsx`）**：图片项保持 5 秒自动切换；视频项静音自动播放（`muted`、`playsInline`），仅当前激活项播放，切走时暂停并回到开头，`ended`/`error` 时自动切下一项；另按 `duration + 2s` 设置安全兜底定时器，自动播放被拦截时降级为 5 秒切换。无 `img` 封面时回退 `/images/hero-video.png`。
-- **后台编辑（`src/components/admin/HomeContentAdmin.tsx`）**：每个轮播项可切换「图片 / 视频」。视频支持下：
+- **首页渲染（`src/components/HomeView.tsx`）**：图片项保持 5 秒自动切换；视频项静音自动播放（`muted`、`playsInline`，无 `poster`），仅当前激活项播放，切走时暂停并回到开头，`ended`/`error` 时自动切下一项；另按 `duration + 2s` 设置安全兜底定时器，自动播放被拦截时降级为 5 秒切换。
+- **后台编辑（`src/components/admin/HomeContentAdmin.tsx`）**：每个轮播项可切换「图片 / 视频」。视频项下隐藏图片设置区块，支持：
   - 上传：调用 `checkVideoBitrate()` 检测码率；未超目标码率直接 `uploadVideoDirectToOSS()` 直传 OSS；超标走 `uploadVideoWithAliyunMPS()` 云端压缩（与服务端分级码率规则一致），完成后显示原始/压缩后大小。
   - URL：直接填写视频直链，可实时预览。
-  - 从作品列表选择：若当前轮播项为视频且所选作品有 `videoUrl`，自动填充视频与封面；作品无视频时提示手动上传。
-  - 封面：未上传封面时上传完成后调用 `POST /api/video/snapshots`（`firstFrame: true`）自动截取首帧并保存为封面；也可手动上传或使用已有图片。
+  - 从作品列表选择：若当前轮播项为视频且所选作品有 `videoUrl`，自动填充视频；作品无视频时提示手动上传。
 - **文件清理**：`server/server.js` 的 `getAllUsedFiles()` 同步收集 `heroSlides[].videoUrl`，避免被当作未使用文件清理。
