@@ -117,6 +117,7 @@ export function HomeView() {
   const [currentSlide, setCurrentSlide] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const heroIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const heroVideoRefs = useRef<(HTMLVideoElement | null)[]>([]);
 
   const isPortfolioShareItem = (item: typeof selectedItem) => {
     return !!item && 'id' in item && !('coverImage' in item) && Number.isFinite(Number(item.id));
@@ -172,21 +173,6 @@ export function HomeView() {
     loadData();
   }, []);
 
-  // Hero carousel auto-play
-  useEffect(() => {
-    if (homeContent.heroSlides && homeContent.heroSlides.length > 0) {
-      heroIntervalRef.current = setInterval(() => {
-        setCurrentSlide((prev) => (prev + 1) % (homeContent.heroSlides?.length || 1));
-      }, 5000);
-    }
-    
-    return () => {
-      if (heroIntervalRef.current) {
-        clearInterval(heroIntervalRef.current);
-      }
-    };
-  }, [homeContent.heroSlides]);
-
   const nextHeroSlide = () => {
     const slideCount = homeContent.heroSlides?.length || 1;
     setCurrentSlide((prev) => (prev + 1) % slideCount);
@@ -196,6 +182,108 @@ export function HomeView() {
     const slideCount = homeContent.heroSlides?.length || 1;
     setCurrentSlide((prev) => (prev - 1 + slideCount) % slideCount);
   };
+
+  // 轮播数量变化后修正索引，避免停留在越界位置
+  useEffect(() => {
+    const total = homeContent.heroSlides?.length || 0;
+    if (total > 0 && currentSlide >= total) {
+      setCurrentSlide(0);
+    }
+  }, [homeContent.heroSlides, currentSlide]);
+
+  // Hero carousel auto-play：图片 5 秒切换，视频在当前项内静音自动播放、播完切换
+  useEffect(() => {
+    const slides = homeContent.heroSlides || [];
+    if (heroIntervalRef.current) {
+      clearTimeout(heroIntervalRef.current as unknown as number);
+      heroIntervalRef.current = null;
+    }
+    if (slides.length === 0) return;
+
+    const activeIndex = currentSlide % slides.length;
+    const activeSlide = slides[activeIndex];
+    const isVideo = activeSlide?.type === 'video' && !!activeSlide.videoUrl;
+
+    // 非当前项的视频全部暂停并回到开头，切走即停止解码
+    heroVideoRefs.current.forEach((video, index) => {
+      if (!video || index === activeIndex) return;
+      video.pause();
+      try {
+        video.currentTime = 0;
+      } catch {
+        // 忽略未加载完成时的 seek 异常
+      }
+    });
+
+    const scheduleNext = (delay: number) => {
+      if (heroIntervalRef.current) {
+        clearTimeout(heroIntervalRef.current as unknown as number);
+        heroIntervalRef.current = null;
+      }
+      heroIntervalRef.current = setTimeout(() => {
+        setCurrentSlide((prev) => (prev + 1) % slides.length);
+      }, delay);
+    };
+
+    let cancelled = false;
+    let activeVideo: HTMLVideoElement | null = null;
+    let onLoadedMetadata: (() => void) | null = null;
+
+    if (isVideo) {
+      activeVideo = heroVideoRefs.current[activeIndex];
+      if (!activeVideo) {
+        scheduleNext(5000);
+      } else {
+        activeVideo.muted = true;
+        try {
+          activeVideo.currentTime = 0;
+        } catch {
+          // ignore
+        }
+
+        // 安全兜底：按视频时长 + 2 秒切换，避免某些浏览器不触发 ended
+        const armFallback = () => {
+          if (cancelled || !activeVideo) return;
+          const duration = Number.isFinite(activeVideo.duration) && activeVideo.duration > 0
+            ? activeVideo.duration
+            : 60;
+          scheduleNext((duration + 2) * 1000);
+        };
+        if (activeVideo.readyState >= 1) {
+          armFallback();
+        } else {
+          onLoadedMetadata = armFallback;
+          activeVideo.addEventListener('loadedmetadata', armFallback, { once: true });
+        }
+
+        const playPromise = activeVideo.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {
+            // 自动播放被浏览器拦截时，按图片节奏 5 秒切走
+            if (cancelled) return;
+            if (heroIntervalRef.current) {
+              clearTimeout(heroIntervalRef.current as unknown as number);
+              heroIntervalRef.current = null;
+            }
+            scheduleNext(5000);
+          });
+        }
+      }
+    } else {
+      scheduleNext(5000);
+    }
+
+    return () => {
+      cancelled = true;
+      if (activeVideo && onLoadedMetadata) {
+        activeVideo.removeEventListener('loadedmetadata', onLoadedMetadata);
+      }
+      if (heroIntervalRef.current) {
+        clearTimeout(heroIntervalRef.current as unknown as number);
+        heroIntervalRef.current = null;
+      }
+    };
+  }, [currentSlide, homeContent.heroSlides]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -341,15 +429,36 @@ export function HomeView() {
                     index === currentSlide ? 'opacity-100' : 'opacity-0'
                   }`}
                 >
-                  <img
-                    className="w-full h-full object-cover"
-                    alt={`Hero slide ${index + 1}`}
-                    src={slide.img || '/images/hero-video.png'}
-                    loading={index === 0 ? "eager" : "lazy"}
-                    onError={(e) => {
-                      (e.target as HTMLImageElement).src = '/images/hero-video.png';
-                    }}
-                  />
+                  {slide.type === 'video' && slide.videoUrl ? (
+                    <video
+                      ref={(el) => {
+                        heroVideoRefs.current[index] = el;
+                        if (el) el.muted = true;
+                      }}
+                      className="w-full h-full object-cover"
+                      src={slide.videoUrl}
+                      poster={slide.img || '/images/hero-video.png'}
+                      muted
+                      playsInline
+                      preload={index === currentSlide ? 'auto' : 'metadata'}
+                      onEnded={() => {
+                        if (index === currentSlide) nextHeroSlide();
+                      }}
+                      onError={() => {
+                        if (index === currentSlide) nextHeroSlide();
+                      }}
+                    />
+                  ) : (
+                    <img
+                      className="w-full h-full object-cover"
+                      alt={`Hero slide ${index + 1}`}
+                      src={slide.img || '/images/hero-video.png'}
+                      loading={index === 0 ? "eager" : "lazy"}
+                      onError={(e) => {
+                        (e.target as HTMLImageElement).src = '/images/hero-video.png';
+                      }}
+                    />
+                  )}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent z-10"></div>
                   <div 
                     className="absolute bottom-6 left-6 z-20 flex items-center gap-4 cursor-pointer"

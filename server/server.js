@@ -1801,6 +1801,7 @@ async function getReferencedFiles() {
   if (homeContent.heroSlides && Array.isArray(homeContent.heroSlides)) {
     homeContent.heroSlides.forEach(slide => {
       if (slide.img) files.add(slide.img);
+      if (slide.videoUrl) files.add(slide.videoUrl);
     });
   }
 

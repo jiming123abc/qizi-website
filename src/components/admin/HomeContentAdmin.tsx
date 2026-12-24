@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
-import { Save, Image, Link, FileImage, Loader2, Plus, X, Check, AlertCircle, Sparkles } from 'lucide-react';
+import { Save, Image, Link, FileImage, Loader2, Plus, X, Check, AlertCircle, Sparkles, Video, Film } from 'lucide-react';
 import { getHomeContent, saveHomeContent, HomeContent, getPortfolioItems, PortfolioItem } from '../../data/store';
-import { uploadImage, UploadError } from '../../lib/ossUtils';
+import { uploadImage, UploadError, checkVideoBitrate, uploadVideoDirectToOSS, uploadVideoWithAliyunMPS, UploadProgress } from '../../lib/ossUtils';
 import { generateHeroSlideImage, ensureImageOnOSS } from '../../lib/aiGenerator';
 
 export function HomeContentAdmin() {
@@ -18,8 +18,14 @@ export function HomeContentAdmin() {
   const [isLoading, setIsLoading] = useState(false);
   const [editingSlideIndex, setEditingSlideIndex] = useState<number | null>(null);
   const [slideImageSource, setSlideImageSource] = useState<'upload' | 'url'>('upload');
+  const [slideVideoSource, setSlideVideoSource] = useState<'upload' | 'url'>('upload');
   const [imageUploadStatus, setImageUploadStatus] = useState({
     phase: 'idle' as 'idle' | 'uploading' | 'done',
+    progress: 0,
+    message: ''
+  });
+  const [videoUploadStatus, setVideoUploadStatus] = useState({
+    phase: 'idle' as 'idle' | 'checking' | 'compressing' | 'uploading' | 'done',
     progress: 0,
     message: ''
   });
@@ -48,6 +54,12 @@ export function HomeContentAdmin() {
     
     loadContent();
   }, []);
+
+  // 切换编辑中的轮播项时清空上一次的上传状态
+  useEffect(() => {
+    setImageUploadStatus({ phase: 'idle', progress: 0, message: '' });
+    setVideoUploadStatus({ phase: 'idle', progress: 0, message: '' });
+  }, [editingSlideIndex]);
 
   const handleImageUpload = async (file: File, slideIndex?: number, isHeroImage?: boolean, forceLocal: boolean = false) => {
     setIsLoading(true);
@@ -103,14 +115,110 @@ export function HomeContentAdmin() {
     }
   };
 
+  // 轮播视频上传：低码率直传 OSS，高码率走阿里云 MPS 云端压缩
+  const handleSlideVideoUpload = async (file: File, slideIndex: number) => {
+    setIsLoading(true);
+    setVideoUploadStatus({ phase: 'checking', progress: 0, message: '正在检测视频码率...' });
+
+    const updateProgress = (progress: UploadProgress) => {
+      setVideoUploadStatus({
+        phase: progress.phase,
+        progress: progress.progress,
+        message: progress.message
+      });
+    };
+
+    try {
+      const check = await checkVideoBitrate(file);
+      let result;
+      if (check.decision === 'direct_oss') {
+        setVideoUploadStatus({ phase: 'uploading', progress: 0, message: '码率符合要求，正在上传视频...' });
+        result = await uploadVideoDirectToOSS(file, updateProgress);
+      } else {
+        setVideoUploadStatus({
+          phase: 'compressing',
+          progress: 0,
+          message: `码率 ${check.bitrateKbps ?? '未知'}kbps 超过 ${check.resolutionLabel} 档目标 ${check.targetBitrateKbps}kbps，正在使用阿里云云端压缩...`
+        });
+        result = await uploadVideoWithAliyunMPS(
+          file,
+          {
+            targetBitrateKbps: check.targetBitrateKbps,
+            originalBitrateKbps: check.bitrateKbps,
+            width: check.width,
+            height: check.height,
+          },
+          updateProgress
+        );
+      }
+
+      const hadCover = !!content.heroSlides[slideIndex]?.img;
+      let posterUrl = '';
+
+      // 未设置封面时，自动截取视频首帧作为封面/加载占位（失败不影响上传结果）
+      if (!hadCover) {
+        setVideoUploadStatus({ phase: 'uploading', progress: 96, message: '视频上传完成，正在截取视频首帧作为封面...' });
+        try {
+          const snapshotRes = await fetch('/api/video/snapshots', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ videoUrl: result.url, firstFrame: true })
+          });
+          const snapshotData = await snapshotRes.json();
+          if (snapshotData.success && snapshotData.urls && snapshotData.urls[0]) {
+            posterUrl = snapshotData.urls[0];
+          }
+        } catch (snapshotError) {
+          console.warn('自动截取轮播视频首帧失败:', snapshotError);
+        }
+      }
+
+      setContent(prev => {
+        const newSlides = [...prev.heroSlides];
+        if (!newSlides[slideIndex]) return prev;
+        const current = newSlides[slideIndex];
+        newSlides[slideIndex] = {
+          ...current,
+          type: 'video',
+          videoUrl: result.url,
+          img: current.img || posterUrl
+        };
+        return { ...prev, heroSlides: newSlides };
+      });
+
+      const originalMB = (file.size / 1024 / 1024).toFixed(2);
+      const compressedMB = result.compressed && result.compressedSizeKB
+        ? (result.compressedSizeKB / 1024).toFixed(2)
+        : null;
+      setVideoUploadStatus({
+        phase: 'done',
+        progress: 100,
+        message: compressedMB
+          ? `视频压缩上传完成\n大小: ${originalMB}MB -> ${compressedMB}MB`
+          : `视频上传完成\n大小: ${originalMB}MB`
+      });
+    } catch (error) {
+      const uploadError = error as Error;
+      setVideoUploadStatus({
+        phase: 'done',
+        progress: 0,
+        message: `视频上传失败: ${uploadError.message}`
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const addSlide = () => {
     const newId = Math.max(...content.heroSlides.map(s => s.id), 0) + 1;
-    const newSlide = { id: newId, img: '', label: '', title: '' };
+    const newSlide = { id: newId, img: '', label: '', title: '', type: 'image' as const };
     setContent(prev => ({
       ...prev,
       heroSlides: [...prev.heroSlides, newSlide]
     }));
     setEditingSlideIndex(content.heroSlides.length);
+    setImageUploadStatus({ phase: 'idle', progress: 0, message: '' });
+    setVideoUploadStatus({ phase: 'idle', progress: 0, message: '' });
   };
 
   const removeSlide = (index: number) => {
@@ -135,9 +243,13 @@ export function HomeContentAdmin() {
         img: item.img,
         label: item.tag,
         title: item.title,
-        portfolioId: item.id
+        portfolioId: item.id,
+        ...(newSlides[index].type === 'video' && item.videoUrl ? { videoUrl: item.videoUrl } : {})
       };
       setContent(prev => ({ ...prev, heroSlides: newSlides }));
+      if (newSlides[index].type === 'video' && !item.videoUrl) {
+        alert('该作品没有视频，请手动上传视频或填写视频地址');
+      }
     }
   };
 
@@ -330,7 +442,205 @@ export function HomeContentAdmin() {
                     </div>
 
                     <div>
-                      <label className="block text-sm font-label text-on-surface mb-2">图片</label>
+                      <label className="block text-sm font-label text-on-surface mb-2">轮播类型</label>
+                      <div className="flex gap-2">
+                        <button
+                          onClick={() => updateSlide(index, 'type', 'image')}
+                          className={`flex items-center gap-2 px-3 py-1.5 rounded border text-xs transition-all ${
+                            slide.type !== 'video'
+                              ? 'bg-primary/20 border-primary/50 text-primary'
+                              : 'bg-surface-container border-white/10 text-on-surface-variant'
+                          }`}
+                        >
+                          <Image className="w-3 h-3" />
+                          图片
+                        </button>
+                        <button
+                          onClick={() => updateSlide(index, 'type', 'video')}
+                          className={`flex items-center gap-2 px-3 py-1.5 rounded border text-xs transition-all ${
+                            slide.type === 'video'
+                              ? 'bg-primary/20 border-primary/50 text-primary'
+                              : 'bg-surface-container border-white/10 text-on-surface-variant'
+                          }`}
+                        >
+                          <Video className="w-3 h-3" />
+                          视频
+                        </button>
+                      </div>
+                      {slide.type === 'video' && (
+                        <p className="text-xs text-on-surface-variant/60 mt-1">
+                          视频在首页静音自动播放，播完后自动切换下一项；图片轮播保持 5 秒切换
+                        </p>
+                      )}
+                    </div>
+
+                    {slide.type === 'video' && (
+                      <div>
+                        <label className="block text-sm font-label text-on-surface mb-2">视频</label>
+                        {editingSlideIndex === index ? (
+                          <div className="space-y-3">
+                            <div className="flex gap-2">
+                              <button
+                                onClick={() => setSlideVideoSource('upload')}
+                                className={`flex items-center gap-2 px-3 py-1 rounded border text-xs transition-all ${
+                                  slideVideoSource === 'upload'
+                                    ? 'bg-primary/20 border-primary/50 text-primary'
+                                    : 'bg-surface-container border-white/10 text-on-surface-variant'
+                                }`}
+                              >
+                                <Film className="w-3 h-3" />
+                                上传
+                              </button>
+                              <button
+                                onClick={() => setSlideVideoSource('url')}
+                                className={`flex items-center gap-2 px-3 py-1 rounded border text-xs transition-all ${
+                                  slideVideoSource === 'url'
+                                    ? 'bg-primary/20 border-primary/50 text-primary'
+                                    : 'bg-surface-container border-white/10 text-on-surface-variant'
+                                }`}
+                              >
+                                <Link className="w-3 h-3" />
+                                URL
+                              </button>
+                            </div>
+
+                            {slideVideoSource === 'upload' && (
+                              <>
+                                {slide.videoUrl ? (
+                                  <div className="relative rounded-lg overflow-hidden border border-white/10 bg-black">
+                                    <video
+                                      src={slide.videoUrl}
+                                      poster={slide.img || undefined}
+                                      muted
+                                      playsInline
+                                      preload="metadata"
+                                      className="w-full h-32 object-cover"
+                                    />
+                                    <button
+                                      onClick={() => updateSlide(index, 'videoUrl', '')}
+                                      className="absolute top-1 right-1 p-1 rounded bg-black/50 text-white hover:bg-black/70 transition-colors"
+                                      title="移除视频"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <label className="flex flex-col items-center justify-center w-full h-32 rounded-lg border-2 border-dashed border-white/20 cursor-pointer hover:border-primary/50 transition-colors">
+                                    <Film className="w-6 h-6 text-on-surface-variant mb-1" />
+                                    <span className="text-xs text-on-surface-variant">上传视频</span>
+                                    <span className="text-[10px] text-on-surface-variant/50 mt-1">MP4 / WebM / OGG / MOV，超码率自动云端压缩</span>
+                                    <input
+                                      type="file"
+                                      accept="video/mp4,video/webm,video/ogg,video/quicktime"
+                                      onChange={(e) => {
+                                        const file = e.target.files?.[0];
+                                        e.target.value = '';
+                                        if (file) handleSlideVideoUpload(file, index);
+                                      }}
+                                      className="hidden"
+                                    />
+                                  </label>
+                                )}
+                              </>
+                            )}
+
+                            {slideVideoSource === 'url' && (
+                              <div className="space-y-3">
+                                <input
+                                  type="text"
+                                  value={slide.videoUrl || ''}
+                                  onChange={(e) => updateSlide(index, 'videoUrl', e.target.value)}
+                                  className="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-white/10 text-on-surface text-sm placeholder:text-on-surface-variant/50 focus:outline-none focus:border-primary/50 transition-colors"
+                                  placeholder="视频URL（mp4 等直链）"
+                                />
+                                {slide.videoUrl && (
+                                  <div className="rounded-lg overflow-hidden border border-white/10 bg-black">
+                                    <video
+                                      src={slide.videoUrl}
+                                      poster={slide.img || undefined}
+                                      muted
+                                      playsInline
+                                      preload="metadata"
+                                      className="w-full h-32 object-cover"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {videoUploadStatus.phase !== 'idle' && editingSlideIndex === index && (
+                              <div className="mt-3 p-4 rounded-xl bg-surface-container border border-white/10">
+                                <div className="flex items-start gap-3">
+                                  {(videoUploadStatus.phase === 'checking' || videoUploadStatus.phase === 'compressing' || videoUploadStatus.phase === 'uploading') && videoUploadStatus.progress < 100 && (
+                                    <Loader2 className="w-4 h-4 text-secondary animate-spin mt-0.5 flex-shrink-0" />
+                                  )}
+                                  {videoUploadStatus.phase === 'done' && videoUploadStatus.message.includes('失败') && (
+                                    <AlertCircle className="w-4 h-4 text-red-400 mt-0.5 flex-shrink-0" />
+                                  )}
+                                  {videoUploadStatus.phase === 'done' && !videoUploadStatus.message.includes('失败') && (
+                                    <Check className="w-4 h-4 text-green-400 mt-0.5 flex-shrink-0" />
+                                  )}
+                                  <div className="flex-1">
+                                    <div className={`text-sm whitespace-pre-line ${videoUploadStatus.message.includes('失败') ? 'text-red-400' : 'text-on-surface-variant'}`}>
+                                      {videoUploadStatus.message}
+                                    </div>
+                                    {videoUploadStatus.phase !== 'done' && videoUploadStatus.progress > 0 && (
+                                      <div className="text-xs text-on-surface-variant/70 mt-1">
+                                        进度：{videoUploadStatus.progress}%
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                                {videoUploadStatus.phase !== 'done' && (
+                                  <div className="mt-3">
+                                    <div className="w-full bg-white/5 rounded-full h-3 overflow-hidden">
+                                      <div
+                                        className="h-full rounded-full bg-gradient-to-r from-primary to-secondary transition-all duration-300"
+                                        style={{ width: `${videoUploadStatus.progress}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          slide.videoUrl ? (
+                            <div className="relative rounded-lg overflow-hidden border border-white/10 bg-black">
+                              <video
+                                src={slide.videoUrl}
+                                poster={slide.img || undefined}
+                                muted
+                                playsInline
+                                preload="metadata"
+                                className="w-full h-32 object-cover"
+                              />
+                              <button
+                                onClick={() => setEditingSlideIndex(index)}
+                                className="absolute bottom-2 right-2 px-2 py-1 rounded bg-black/50 text-white text-xs hover:bg-black/70 transition-colors"
+                              >
+                                编辑
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center justify-between rounded-lg border border-dashed border-white/20 px-3 py-3">
+                              <p className="text-xs text-on-surface-variant/60">尚未设置视频</p>
+                              <button
+                                onClick={() => setEditingSlideIndex(index)}
+                                className="px-2 py-1 rounded bg-black/50 text-white text-xs hover:bg-black/70 transition-colors"
+                              >
+                                编辑
+                              </button>
+                            </div>
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-sm font-label text-on-surface mb-2">
+                        {slide.type === 'video' ? '封面图片（可选，留空自动截取视频首帧）' : '图片'}
+                      </label>
                       
                       {editingSlideIndex === index ? (
                         <div className="space-y-3">
@@ -474,7 +784,7 @@ export function HomeContentAdmin() {
                           )}
                         </div>
                       ) : (
-                        slide.img && (
+                        slide.type !== 'video' && slide.img && (
                           <div className="relative rounded-lg overflow-hidden border border-white/10">
                             <img src={slide.img} alt={`Slide ${index + 1}`} className="w-full h-32 object-cover" />
                             <button
